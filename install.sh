@@ -38,7 +38,8 @@
 #       --manifests-only      stop after placing the manifests (no workload install)
 #       --prune               remove older SDK, runtime and host versions from DIR
 #       --list-channels       show the channels that currently have daily builds, with today's SDK version, and exit
-#       --clean               remove DIR and, when it points at DIR, the global.json in the current directory, and exit
+#       --clean               remove DIR and, in the current directory, the global.json that points at it and the
+#                             NuGet.config written for it, and exit
 #   -h, --help
 #
 # Requires: bash 3.2+, curl, unzip, perl. macOS or Linux (Apple workloads need macOS).

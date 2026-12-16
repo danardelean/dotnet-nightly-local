@@ -58,6 +58,10 @@ check "channel names look like channels" "" "$(echo "$channels" | tail -n +2 | c
 check "versions are versions or ?, never a web page" "" "$(echo "$channels" | tail -n +2 | awk '{print $2}' | grep -v -E '^(\?|[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?)$' || true)"
 check "channel_version: unknown channel gives ?" "?" "$(channel_version no.such.channel)"
 
+echo "== --help"
+help="$("$SCRIPT" --help)"
+check "every option main takes is described" "" "$(sed -n '/^main() {/,$p' "$SCRIPT" | grep -o -E '^ +(-[a-z]\|)?--[a-z-]+\)' | grep -o -E -- '--[a-z-]+' | while read -r o; do echo "$help" | grep -q -E -- "^ +(-[a-z], )?$o( |\$)" || echo "$o"; done)"
+
 echo "== channel required"
 msg="$("$SCRIPT" --no-global-json 2>&1)"; rc=$?
 check "no channel: exit 1" "1" "$rc"

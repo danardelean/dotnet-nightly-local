@@ -81,6 +81,11 @@ Check 'channel names look like channels' '0' (CountMatching ($channels.Lines | S
 Check 'versions are versions or ?, never a web page' '0' (CountMatching ($channels.Lines | Select-Object -Skip 1 | ForEach-Object { ($_ -split ' +')[1] }) '^(?!(\?|\d+\.\d+\.\d+(-[A-Za-z0-9.]+)?)$)')
 Check 'channel_version: unknown channel gives ?' '?' (Get-ChannelVersion 'no.such.channel')
 
+Write-Host '== -Help'
+$helpText = (Run (Get-Location).Path @('-Help')).Text
+$options = @((Get-Command $Script).Parameters.Keys | Where-Object { [System.Management.Automation.PSCmdlet]::CommonParameters -notcontains $_ -and $_ -ne 'Help' })
+Check 'every parameter is described' '' (@($options | Where-Object { $helpText -notmatch "(?m)^\s+-$_ [^\n]*\n\s+\S" }) -join ' ')
+
 Write-Host '== channel required'
 $r = Run (Get-Location).Path @('-NoGlobalJson')
 Check 'no channel: exit 1' '1' $r.ExitCode
