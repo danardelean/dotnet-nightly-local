@@ -47,7 +47,7 @@ With the feeds taken from the commits, the same commands, each in an empty folde
 One run lost the network half way: it ended with `no usable answer from https://api.nuget.org/... (HTTP 000)`, exit 1 and
 nothing installed. The rule that the commits name the feeds was checked against the October builds too
 (iOS `27.0.12212-net11-rc.2` and `27.0.12277-net12-p1`, Android `37.2.0-rc.2.84` and `37.99.0-preview.1.135`): every pack
-is found. Both suites: `passed: 158  failed: 0`. Windows still has not been run.
+is found. Both suites: `passed: 167  failed: 0`. Windows still has not been run.
 
 ## 1. Update in place (macOS, the Maui.NativeStyles clone)
 

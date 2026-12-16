@@ -272,7 +272,7 @@ for f in darc-pub-dotnet-macios-cccccccc darc-pub-dotnet-macios-gone0000 dotnet1
 mkdir -p "$srv/www/nuget.org/microsoft.netcore.app.ref" && echo '{"versions":["10.0.16","11.0.1"]}' > "$srv/www/nuget.org/microsoft.netcore.app.ref/index.json"
 # the script's main, with every service replaced by the local one
 local_run() { ( DNCENG="$W/dnceng"; NUGET_ORG="$W/nuget.org/index.json"; NUGET_ORG_FLAT="$W/nuget.org"; RAW_GITHUB="$W/raw"; SDK_HOSTS=("$W/released" "$W/daily")
-  GITHUB_API="$W/api"; INSTALL_SCRIPT_URL="$W/dotnet-install.sh"; RETRY_DELAY=0; installed_xcode() { echo 27.2; }; set -euo pipefail; main "$@" ) 2>&1; }
+  GITHUB_API="$W/api"; FEEDS_API="$W/${SEARCH:-search}"; INSTALL_SCRIPT_URL="$W/dotnet-install.sh"; RETRY_DELAY=0; installed_xcode() { echo 27.2; }; set -euo pipefail; main "$@" ) 2>&1; }
 # fake_sdk DIR VERSION COMMIT RUNTIME: an SDK folder as the archive leaves it, with a fake dotnet
 fake_sdk() {
   mkdir -p "$1/sdk/$2" "$1/shared/Microsoft.NETCore.App/$4"
@@ -321,6 +321,10 @@ out="$(cd "$srv/mine" && local_run --clean)"
 check "--clean keeps one that is not ours" "nuget.config" "$(ls -A "$srv/mine")"
 cp -R "$p" "$srv/ours"; out="$(cd "$srv/ours" && local_run --clean)"
 check "--clean removes ours" "" "$(ls -A "$srv/ours")"
+mkdir -p "$srv/odd"; cp -R .dotnet "$srv/odd/a&b--c"; out="$(cd "$srv/odd" && local_run --skip-sdk --manifests-only --dir 'a&b--c')"
+check "a folder name with & and --: valid XML" "a&b--c/nuget-packages" "$(config "$srv/odd/NuGet.config" | sed 's/.*| //')"
+out="$(cd "$srv/odd" && local_run --clean --dir 'a&b--c')"
+check "and --clean still knows it" "" "$(ls -A "$srv/odd")"
 
 echo "== a workload no manifest defines, a feed that is down: the run ends, nothing installed"
 : > "$FAKE_LOG"; cp global.json before.json
@@ -401,6 +405,14 @@ check "no Xcode note when they match" "0" "$(echo "$out" | grep -c 'made for Xco
 manifest nuget.org $sdk.ios 11.0.100 27.3.20 ios "" "" "" 27.3
 out="$(local_run --skip-sdk --workloads ios)"
 check "an ios for another Xcode: said so" "1" "$(echo "$out" | grep -c '! made for Xcode 27.3, this Mac has 27.2')"
+out="$(local_run --skip-sdk --platform-fixes --workloads ios)"
+check "with it, the one for this Xcode wins over a higher one, on a feed or in the folder" "27.2.60" "$(ls $m/$sdk.ios)"
+rm -rf .dotnet; fake_sdk .dotnet 11.0.102 $A 11.0.2; bundled .dotnet 11.0.100 $mono 11.0.102 wasm-tools; : > "$FAKE_LOG"
+mv "$srv/www/nuget.org/$sdk.ios.manifest-11.0.100/index.json" "$srv/ios.json"; echo '{"versions":["27.2.40"]}' > "$srv/www/nuget.org/$sdk.ios.manifest-11.0.100/index.json"
+out="$(local_run --skip-sdk --platform-fixes --manifests-only)"; out="$(local_run --skip-sdk --workloads ios)"
+check "manifests first, packs in a later run: their feeds are still sources" "darc-pub-dotnet-android-66666666 darc-pub-dotnet-macios-44444444" "$(sources | tr ' ' '\n' | grep -E 'android|macios-4' | sort | tr '\n' ' ' | sed 's/ $//')"
+check "and in NuGet.config" "1" "$(grep -c 'key="darc-pub-dotnet-macios-44444444"' NuGet.config)"
+mv "$srv/ios.json" "$srv/www/nuget.org/$sdk.ios.manifest-11.0.100/index.json"
 cd "$srv/alpha"; out="$(local_run --skip-sdk --platform-fixes --workloads ios)"
 check "prerelease band: nothing to add" "1" "$(echo "$out" | grep -c 'platform-fixes: nothing to add')"
 
@@ -415,6 +427,11 @@ fake_sdk .dotnet 11.0.102 $C 11.0.2
 record=.dotnet/metadata/workloads/InstalledPacks/v1/Some.Runtime.Pack
 mkdir -p .dotnet/packs/Some.Runtime.Pack/11.0.2 .dotnet/packs/Some.Runtime.Pack/10.0.16 $record/11.0.2 .dotnet/sdk/11.0.101 \
   .dotnet/nuget-packages/microsoft.netcore.app.ref/11.0.2 .dotnet/nuget-packages/microsoft.netcore.app.ref/1.0.0
+mv "$srv/www/dotnet-install.sh" "$srv/good.sh"; echo 'echo "download failed" >&2; exit 1' > "$srv/www/dotnet-install.sh"
+out="$(local_run --version 11.0.102-servicing.2 --manifests-only)"; rc=$?
+check "the new build does not arrive: exit 1" "1" "$rc"
+check "the old one is still whole" "$C 10.0.16 11.0.2" "$(head -1 .dotnet/sdk/11.0.102/.version) $(ls .dotnet/packs/Some.Runtime.Pack | tr '\n' ' ' | sed 's/ $//')"
+mv "$srv/good.sh" "$srv/www/dotnet-install.sh"
 out="$(local_run --version 11.0.102-servicing.2 --manifests-only)"; rc=$?
 check "exit code" "0" "$rc"
 check "said so" "1" "$(echo "$out" | grep -c 'is the build of commit cccccccc, today.s is aaaaaaaa: replacing it')"
@@ -426,6 +443,10 @@ out="$(local_run --version 11.0.102-servicing.2 --manifests-only)"
 check "same build again: kept" "0" "$(echo "$out" | grep -c 'replacing it')"
 out="$(local_run --version 9.9.999 --manifests-only)"; rc=$?
 check "a build that does not exist: exit 1" "1" "$rc"
+out="$(local_run --list-workloads --version 11.0.102-servicing.2)"; rc=$?
+check "list-workloads on a daily: exit 0" "0" "$rc"
+out="$(SEARCH=dnceng/down local_run --list-workloads --version 11.0.102-servicing.2)"; rc=$?
+check "list-workloads, the feed search is down: exit 1, no list" "1 0" "$rc $(echo "$out" | grep -c '^Install:')"
 cd /; kill "$server" 2>/dev/null; wait "$server" 2>/dev/null; rm -rf "${srv:?}"
 
 echo; echo "passed: $pass  failed: $fail"

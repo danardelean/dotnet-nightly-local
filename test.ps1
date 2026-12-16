@@ -316,12 +316,12 @@ Manifest 'dotnet12' "$sdk.ios" '12.0.100-alpha.1' '27.2.9-net12-p1' 'ios'
 Put "raw/dotnet/maui/$B/NuGet.config" (('darc-pub-dotnet-macios-cccccccc', 'darc-pub-dotnet-macios-gone0000', 'dotnet10' | ForEach-Object { "<add key=`"$_`" value=`"https://pkgs.dev.azure.com/dnceng/public/_packaging/$_/nuget/v3/index.json`" />" }) -join "`n")
 Put 'nuget.org/microsoft.netcore.app.ref/index.json' '{"versions":["10.0.16","11.0.1"]}'
 # the script in a child pwsh, with every service replaced by the local one
-function LocalRun([string]$WorkingDirectory, [hashtable]$Options) {
+function LocalRun([string]$WorkingDirectory, [hashtable]$Options, [string]$search = 'search') {
   $wrapper = Join-Path $srv 'run.ps1'
   $assign = @($Options.GetEnumerator() | ForEach-Object { $v = if ($_.Value -is [bool]) { '$' + $_.Value } else { "'" + $_.Value + "'" }; '$' + $_.Key + ' = ' + $v }) -join "`n"
   Set-Content -Path $wrapper -Value @"
 . '$Script' -DefineOnly
-`$Dnceng = '$W/dnceng'; `$NugetOrg = '$W/nuget.org/index.json'; `$NugetOrgFlat = '$W/nuget.org'; `$RawGithub = '$W/raw'; `$GithubApi = '$W/api'; `$SdkHosts = @('$W/released', '$W/daily'); `$RetryDelay = 0
+`$Dnceng = '$W/dnceng'; `$NugetOrg = '$W/nuget.org/index.json'; `$NugetOrgFlat = '$W/nuget.org'; `$RawGithub = '$W/raw'; `$GithubApi = '$W/api'; `$FeedsApi = '$W/$search'; `$SdkHosts = @('$W/released', '$W/daily'); `$RetryDelay = 0
 $assign
 function Get-InstalledXcode { '27.2' }
 try { if (`$ListWorkloads) { Show-Workloads } else { Invoke-Main } } catch { Write-Host `$_; exit 1 }
@@ -373,7 +373,7 @@ $r = LocalRun $p @{ SkipSdk = $true; Workloads = 'maui,android' }
 Check 'second run: nothing changes' '3' (CountMatching $r.Lines '\(present\)')
 
 Write-Host '== NuGet.config: the same feeds, its own package folder'
-function ConfigOf([string]$Path) { $x = [xml](Get-Content -Raw $Path); "$(($x.configuration.packageSources.add | ForEach-Object key) -join ' ') | $($x.configuration.config.add.value)" }
+function ConfigOf([string]$Path) { try { $x = [xml](Get-Content -Raw $Path) } catch { return 'not XML' }; "$(($x.configuration.packageSources.add | ForEach-Object key) -join ' ') | $($x.configuration.config.add.value)" }
 function Entries([string]$Path) { (@(Get-ChildItem $Path -Force | ForEach-Object Name | Sort-Object)) -join ' ' }
 Check 'written: the feeds of the install, packages inside the folder' 'nuget.org dotnet11 darc-pub-dotnet-dotnet-aaaaaaaa darc-pub-dotnet-dotnet-aaaaaaaa-1 darc-pub-dotnet-macios-cccccccc | .dotnet/nuget-packages' (ConfigOf (Join-Path $p 'NuGet.config'))
 $mine = Join-Path $srv 'mine'; $none = Join-Path $srv 'none'; $ours = Join-Path $srv 'ours'
@@ -392,6 +392,11 @@ $r = LocalRun $mine @{ Clean = $true }
 Check '-Clean keeps one that is not ours' 'nuget.config' (Entries $mine)
 $r = LocalRun $ours @{ Clean = $true }
 Check '-Clean removes ours' '' (Entries $ours)
+$odd = Join-Path $srv 'odd'; New-Item -ItemType Directory -Force -Path $odd | Out-Null; Copy-Item -Recurse $d (Join-Path $odd 'a&b--c')
+$r = LocalRun $odd @{ SkipSdk = $true; ManifestsOnly = $true; Dir = 'a&b--c' }
+Check 'a folder name with & and --: valid XML' 'a&b--c/nuget-packages' ((ConfigOf (Join-Path $odd 'NuGet.config')) -replace '.*\| ', '')
+$r = LocalRun $odd @{ Clean = $true; Dir = 'a&b--c' }
+Check 'and -Clean still knows it' '' (Entries $odd)
 
 Write-Host '== a workload no manifest defines, a feed that is down: the run ends, nothing installed'
 Set-Content -Path $env:FAKE_LOG -Value '' -NoNewline; $before = Get-Content -Raw (Join-Path $p 'global.json')
@@ -473,6 +478,14 @@ Check 'no Xcode note when they match' '0' (CountMatching $r.Lines 'made for Xcod
 Manifest 'nuget.org' "$sdk.ios" '11.0.100' '27.3.20' 'ios' '' '' $null '27.3'
 $r = LocalRun $p @{ SkipSdk = $true; Workloads = 'ios' }
 Check 'an ios for another Xcode: said so' '1' (CountMatching $r.Lines '! made for Xcode 27\.3, this Mac has 27\.2')
+$r = LocalRun $p @{ SkipSdk = $true; PlatformFixes = $true; Workloads = 'ios' }
+Check 'with it, the one for this Xcode wins over a higher one, on a feed or in the folder' '27.2.60' (Folders "$m/$sdk.ios")
+Remove-Item -Recurse -Force $d; New-FakeSdk $d '11.0.102' $A '11.0.2'; Add-Bundled $d '11.0.100' $mono '11.0.102' 'wasm-tools'
+$index = Join-Path $www "nuget.org/$sdk.ios.manifest-11.0.100/index.json"; $saved = Get-Content -Raw $index; Set-Content $index '{"versions":["27.2.40"]}'
+$r = LocalRun $p @{ SkipSdk = $true; PlatformFixes = $true; ManifestsOnly = $true }; $r = LocalRun $p @{ SkipSdk = $true; Workloads = 'ios' }
+Check 'manifests first, packs in a later run: their feeds are still sources' 'darc-pub-dotnet-android-66666666 darc-pub-dotnet-macios-44444444' (@((Sources) -split ' ' | Where-Object { $_ -match 'android|macios-4' } | Sort-Object) -join ' ')
+Check 'and in NuGet.config' $true ((Get-Content -Raw (Join-Path $p 'NuGet.config')).Contains('key="darc-pub-dotnet-macios-44444444"'))
+Set-Content $index $saved
 $r = LocalRun (Join-Path $srv 'alpha') @{ SkipSdk = $true; PlatformFixes = $true; Workloads = 'ios' }
 Check 'prerelease band: nothing to add' '1' (CountMatching $r.Lines 'PlatformFixes: nothing to add')
 
@@ -485,6 +498,11 @@ New-FakeSdk (Join-Path $srv 'archive') '11.0.102' $A '11.0.2'
 New-FakeSdk $d '11.0.102' $C '11.0.2'
 $pack = Join-Path $d 'packs/Some.Runtime.Pack'; $record = Join-Path $d 'metadata/workloads/InstalledPacks/v1/Some.Runtime.Pack'
 New-Item -ItemType Directory -Force -Path "$pack/11.0.2", "$pack/10.0.16", "$record/11.0.2", (Join-Path $d 'sdk/11.0.101'), (Join-Path $d 'nuget-packages/microsoft.netcore.app.ref/11.0.2'), (Join-Path $d 'nuget-packages/microsoft.netcore.app.ref/1.0.0') | Out-Null
+$archive = Join-Path $www "daily/Sdk/11.0.102-servicing.2/dotnet-sdk-11.0.102-$(Get-Rid).$ext"; Move-Item $archive "$archive.good"; Set-Content $archive 'not an archive'
+$r = LocalRun $p @{ Version = '11.0.102-servicing.2'; ManifestsOnly = $true }
+Check 'the new build does not arrive: exit 1' '1' $r.ExitCode
+Check 'the old one is still whole' "$C 10.0.16 11.0.2" "$(Get-Content (Join-Path $d 'sdk/11.0.102/.version') -TotalCount 1) $(Folders $pack)"
+Move-Item -Force "$archive.good" $archive
 $r = LocalRun $p @{ Version = '11.0.102-servicing.2'; ManifestsOnly = $true }
 Check 'exit code' '0' $r.ExitCode
 Check 'said so' '1' (CountMatching $r.Lines "is the build of commit cccccccc, today's is aaaaaaaa: replacing it")
@@ -496,6 +514,10 @@ $r = LocalRun $p @{ Version = '11.0.102-servicing.2'; ManifestsOnly = $true }
 Check 'same build again: kept' '0|1' "$(CountMatching $r.Lines 'replacing it')|$(CountMatching $r.Lines 'is already installed')"
 $r = LocalRun $p @{ Version = '9.9.999'; ManifestsOnly = $true }
 Check 'a build that does not exist: exit 1' '1' $r.ExitCode
+$r = LocalRun $p @{ ListWorkloads = $true; Version = '11.0.102-servicing.2' }
+Check 'list-workloads on a daily: exit 0' '0' $r.ExitCode
+$r = LocalRun $p @{ ListWorkloads = $true; Version = '11.0.102-servicing.2' } 'dnceng/down'
+Check 'list-workloads, the feed search is down: exit 1, no list' '1 0' "$($r.ExitCode) $(CountMatching $r.Lines '^Install:')"
 $listener.Stop(); Remove-Job $server -Force; Remove-Item -Recurse -Force $srv
 
 Write-Host ''
