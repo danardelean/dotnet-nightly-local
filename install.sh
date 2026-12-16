@@ -50,6 +50,7 @@
 #      after its commit, darc-pub-<owner>-<repo>-<commit>, and the commit is in sdk/<version>/.version. Every workload
 #      manifest package names its repository and commit too, and the NuGet.config of that commit lists the isolated feeds of
 #      the older packs the manifest still refers to; a feed is used when it has a pack that the others lack. Nothing depends on how the branches of the day are called.
+#      A released final SDK (-q ga, or its exact version) needs nuget.org only, and gets nothing newer from elsewhere.
 #   3. Manifests: for every manifest id the SDK lists (KnownWorkloadManifests.txt) the newest package of the SDK's own
 #      version band (<id>.Manifest-<band>, or an earlier release band's: an 11.0.2xx SDK uses the 11.0.100 ones until it
 #      has its own) is placed in sdk-manifests/<band>/, what dotnet/maui's own build does. Builds of the band's own
@@ -225,6 +226,8 @@ version_url() {
     [ -z "$text" ] || { echo "$base/Sdk/$1"; return 0; }
   done
 }
+# A released final build: its workloads are on nuget.org, what dotnet<major> has besides is unreleased
+is_released() { case "$1" in "${SDK_HOSTS[0]}"/Sdk/*-*) return 1 ;; "${SDK_HOSTS[0]}"/*) return 0 ;; *) return 1 ;; esac; }
 # The build in a folder of those hosts, as "SDK version<TAB>commit of dotnet/dotnet"
 build_of() {
   local text; text="$(get_text "$1/productCommit-linux-x64.txt")" || exit 1
@@ -355,14 +358,14 @@ platform_feeds() {
   done
 }
 
-# The feeds to search for manifests, into the caller's `feeds` array: dotnet<major> and nuget.org (a released preview or
-# RC has its manifests there), the isolated feeds of the SDK's own commit, then --platform-fixes, --maui-branch and
+# The feeds to search for manifests, into the caller's `feeds` array: nuget.org, and unless the SDK is a released final build
+# (default_feeds=released) dotnet<major> and the isolated feeds of the SDK's own commit, then --platform-fixes, --maui-branch and
 # --feeds. Reads band, major, commit, platform_fixes, maui_branch, extra_feeds, default_feeds from the caller.
 collect_feeds() {
   local f list xcode
   feeds=()
+  [ "$default_feeds" = 0 ] || add_feed "$NUGET_ORG"   # first: of a version several feeds have, the public copy is taken
   if [ "$default_feeds" = 1 ]; then
-    add_feed "$NUGET_ORG"   # first: of a version several feeds have, the public copy is taken
     f="$(feed_url "dotnet$major")"; if feed_exists "$f"; then add_feed "$f"; fi
     if [ -n "$commit" ]; then
       list="$(commit_feeds dotnet/dotnet "$commit")" || exit 1
@@ -407,7 +410,7 @@ add_manifest_feeds() {
   local feed="$1" pkg="$2" version="$3" folder="$4" source repo sha more f id v packs missing="" still before=${#feeds[@]}
   [ "$feed" != "$NUGET_ORG" ] || return 0
   add_feed "$feed"
-  if [ "$default_feeds" = 1 ]; then
+  if [ "$default_feeds" != 0 ]; then
     packs="$(manifest_packs "$folder/WorkloadManifest.json")"
     while IFS='	' read -r id v; do
       [ -n "$id" ] || continue
@@ -519,6 +522,7 @@ show_workloads() {
   [ -n "$url" ] || die "no SDK archive behind ${version:-https://aka.ms/dotnet/$channel} (see --list-channels)"
   build="$(build_of "$url")" || exit 1
   [ -n "$build" ] || die "no build information in $url"
+  if [ "$default_feeds" = 1 ] && is_released "$url"; then default_feeds=released; fi
   sdk_version="${build%%	*}"; commit="${build#*	}"
   band="$(band_of "$sdk_version")"; major="$(major_of "$sdk_version")"
   log "SDK $sdk_version (band $band)${channel:+, channel $channel}"
@@ -615,6 +619,7 @@ main() {
     local url build installed
     if [ -n "$version" ]; then url="$(version_url "$version")" || exit 1; else url="$(channel_url "$channel" "$quality")"; url="${url%/*}"; fi
     [ -n "$url" ] || die "no SDK archive behind ${version:-https://aka.ms/dotnet/$channel} (see --list-channels)"
+    if [ "$default_feeds" = 1 ] && is_released "$url"; then default_feeds=released; fi
     build="$(build_of "$url")" || exit 1
     installed="$(head -1 "$dir/sdk/${build%%	*}/.version" 2>/dev/null | tr -d '\r' || true)"
     if [ -n "$build" ] && [ -n "$installed" ] && [ "$installed" != "${build#*	}" ]; then

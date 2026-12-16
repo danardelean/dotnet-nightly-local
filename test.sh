@@ -363,6 +363,14 @@ manifest general-testing $sdk.maui 12.0.100-alpha.1 12.0.0-ci.main.2 maui
 out="$(local_run --skip-sdk --workloads maui)"
 check "a newer CI build replaces the one in the folder" "12.0.0-ci.main.2" "$(ls .dotnet/sdk-manifests/12.0.100-alpha.1/$sdk.maui)"
 
+echo "== a released SDK: nuget.org only"
+check "is_released: final, prerelease, daily" "yes no no" "$(for u in "${SDK_HOSTS[0]}/Sdk/11.0.101" "${SDK_HOSTS[0]}/Sdk/11.0.100-rc.1.5" "${SDK_HOSTS[1]}/Sdk/11.0.102-servicing.5"; do is_released "$u" && echo yes || echo no; done | tr '\n' ' ' | sed 's/ $//')"
+mkdir -p "$srv/www/released/Sdk/11.0.101"; echo "sdk_commit=\"$A\" sdk_version=\"11.0.101\"" > "$srv/www/released/Sdk/11.0.101/productCommit-linux-x64.txt"
+out="$(local_run --list-workloads --version 11.0.101)"; rc=$?
+check "exit code" "0" "$rc"
+check "one feed" "1 1" "$(echo "$out" | grep -c '^  http') $(echo "$out" | grep -c '^  http.*/nuget.org/')"
+check "the released maui, not the newer CI one" "1" "$(echo "$out" | grep -c "$sdk.maui: 11.0.0  (nuget.org)")"
+
 echo "== --platform-fixes: the newest builds of the release branches, for the Xcode there is"
 commits() { mkdir -p "$srv/www/api/repos/$1" && python3 -I -c 'import json, sys; print(json.dumps([{"sha": s, "parents": [{"sha": "f" * 40}]} for s in sys.argv[1:]]))' "${@:2}" > "$srv/www/api/repos/$1/commits"; }
 sha() { printf "$1%.0s" $(seq 40); }
