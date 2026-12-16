@@ -1,5 +1,6 @@
 #!/usr/bin/env pwsh
 #Requires -Version 7.0
+
 <#
 .SYNOPSIS
 install.ps1 (dotnet-nightly-local): a .NET nightly SDK and any of its workloads in a folder of your choice.
@@ -86,12 +87,12 @@ Show the channels that currently have daily builds, with today's SDK version, an
 Show the manifests of the channel's band on the feeds and the workload ids each defines, without downloading the SDK
 (with -Channel or -Version), and exit.
 .PARAMETER Clean
-Remove DIR and, when it points at DIR, the global.json in the current directory, and exit.
+Remove DIR and, in the current directory, the global.json that points at it and the NuGet.config written for it, and exit.
 .PARAMETER DefineOnly
 Dot-source the script for its functions and do nothing (used by test.ps1).
 
 .EXAMPLE
-./install.ps1 -Channel 11.0.1xx-rc2 -Workloads maui
+./install.ps1 -Channel 12.0.1xx -Workloads maui
 .EXAMPLE
 ./install.ps1 -ListChannels
 #>
