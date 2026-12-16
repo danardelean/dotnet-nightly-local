@@ -4,7 +4,7 @@ What the automated suites (`test.sh`, `test.ps1`) cannot cover because they need
 `dotnet`, or another operating system. Run each block as written (no inline comments: zsh passes a `#` to the command),
 compare with the expected lines, and keep the output: the article quotes real runs.
 
-Results so far, October 9, 2026, macOS:
+The newest runs are in the next section. Results of October 9, 2026, macOS:
 
 | Block | Result |
 |---|---|
@@ -19,6 +19,35 @@ Results so far, October 9, 2026, macOS:
 | 7. .NET 12 lane (`12.0.1xx`) | OK in a clean folder: SDK `12.0.100-alpha.1.26509.101`, `ios 27.0.12277-net12-p1`, `android 37.99.0-preview.1.135`, `mobile-librarybuilder-net11`; console app runs, `dotnet new ios` and `dotnet new android` build (with a `NuGet.config` naming `dotnet12`). No `maui` manifest for the band. Four script changes on the way, listed in block 7 |
 | 4. Lane check | `11.0.1xx` = RTM branch, `11.0.1xx-rc2` = `26473.112` unchanged since Sept 23, `12.0.1xx` = alpha |
 | 11. After RC2 shipped (October 16, Linux, nuget.org only) | RC2 manifests on nuget.org: maui `11.0.0-rc.2.26505.5`, ios `27.0.12212-net11-rc.2`, android `37.2.0-rc.2.84`; `--list-workloads --version 11.0.100-rc.2.26504.105` against nuget.org alone lists 19 manifests in 12 s; the band's `mono.toolchain.net10` references `10.0.13`, public since October 13. The suites had one date-dependent failure (the RC1 manifest's public `10.0.12` was rewritten to `10.0.13`): the compat patch now applies only when the referenced runtime is not public; `test.sh` and `test.ps1` 107/0 on Linux (pwsh 7.5.3). aka.ms, ci.dot.net and dnceng were not reachable from that container, so no SDK download |
+
+## December 16, 2026: feeds by provenance (macOS, Xcode 27.2)
+
+The runs of October below describe the feeds as they were found then, through the branches of dotnet/maui. By December
+that no longer worked on any lane:
+
+| Lane | Before | Cause |
+|---|---|---|
+| `11.0.1xx`, SDK `11.0.102` | exit 0 with the runtime manifests and packs of `11.0.101`; restore fails with NU1102 on `11.0.2`; a later build of `11.0.102` is "already installed" | `net11.0` idle since November; the `11.0.2` packs are only on `darc-pub-dotnet-dotnet-0306f968`, the feed of the SDK's commit |
+| `11.0.2xx`, SDK `11.0.200-preview.26610.126` | exit 0 without `maui` | band read as `11.0.200-preview.26610`, branch `release/11.0.1xx-preview26610` |
+| `12.0.1xx` | `ios` fails, `maui` skipped | `Microsoft.iOS.Sdk.net11.0_27.2 27.2.11106` is only on `darc-pub-dotnet-macios-9468919c`; `maui` only on `general-testing` |
+
+With the feeds taken from the commits, the same commands, each in an empty folder:
+
+| Run | Result |
+|---|---|
+| `install.sh -c 11.0.1xx -w maui` | 95 s; runtime manifests `11.0.102`; self-contained console app runs, `dotnet new maui` builds for iOS with `Microsoft.NETCore.App.Runtime.iossimulator-arm64 11.0.2` |
+| the same with `--platform-fixes` | Android `37.2.102`, iOS `27.2.11112` (the newest for Xcode 27.2; the head of the branch is `27.3`); maui app builds for iOS and Android |
+| `install.sh -c 11.0.2xx -w maui` | 75 s; manifests of `11.0.100`; console runs, maui app builds for iOS |
+| `install.sh -c 12.0.1xx -w maui` | 82 s; maui `12.0.0-ci.main.26607.2`; console runs; the maui app builds for iOS once `Microsoft.Android` is referenced (XA1052). Android not built: the Android SDK on this Mac has no API 37.2 |
+| `install.sh -c 11.0 -q ga -w maui`, then `--clean` | SDK `11.0.101`, maui `11.0.0`, nuget.org alone; maui app builds for iOS; the folder is empty afterwards |
+| another commit in `.version`, then `-c 11.0.1xx -w maui` again | `is the build of commit deadbeef, today's is 0306f968: replacing it`; SDK and the `11.0.2` packs installed again, iOS and Android ones kept; maui app builds |
+| `install.ps1 -Channel 11.0.1xx -PlatformFixes -Workloads maui`, `-Channel 12.0.1xx -Workloads maui,...` | same manifests, versions and feeds as `install.sh` |
+| `~/.nuget/packages` before and after all of it | unchanged: packages go to `.dotnet/nuget-packages` |
+
+One run lost the network half way: it ended with `no usable answer from https://api.nuget.org/... (HTTP 000)`, exit 1 and
+nothing installed. The rule that the commits name the feeds was checked against the October builds too
+(iOS `27.0.12212-net11-rc.2` and `27.0.12277-net12-p1`, Android `37.2.0-rc.2.84` and `37.99.0-preview.1.135`): every pack
+is found. Both suites: `passed: 157  failed: 0`. Windows still has not been run.
 
 ## 1. Update in place (macOS, the Maui.NativeStyles clone)
 
