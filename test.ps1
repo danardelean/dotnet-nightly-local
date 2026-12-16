@@ -1,8 +1,9 @@
 #!/usr/bin/env pwsh
 #Requires -Version 7.0
-# Tests for install.ps1 that need no Microsoft download: the pure functions, then end-to-end runs on a fake SDK folder
-# (a fake `dotnet` that logs its calls) with the real RC1-band manifests from nuget.org, and the feed discovery from
-# dotnet/maui's NuGet.config. Needs PowerShell 7 and access to nuget.org and GitHub. Windows, macOS or Linux.
+# Tests for install.ps1 that need no Microsoft download: the pure functions, end-to-end runs on fake SDK folders (a fake
+# `dotnet` that logs its calls) with the real RC1-band manifests from nuget.org, and the same against a local server that
+# stands for the feeds, GitHub and the SDK hosts. Nothing depends on which channels exist or what they publish today.
+# Needs PowerShell 7 and access to nuget.org and GitHub. Windows, macOS or Linux.
 #   ./test.ps1
 param([string]$Script = (Join-Path $PSScriptRoot 'install.ps1'))
 $ErrorActionPreference = 'Stop'
@@ -46,14 +47,17 @@ Check 'band 2xx'         '11.0.200-rc.1'      (Get-Band '11.0.201-rc.1.26500.1')
 Check 'label rc.2'       'rc.2'               (Get-Label '11.0.100-rc.2')
 Check 'label none'       ''                   (Get-Label '11.0.100')
 Check 'major'            '11'                 (Get-Major '11.0.100-rc.2.26504.105')
-Check 'maui branch rc.2'    'release/11.0.1xx-rc2'      (Get-MauiBranchFor '11.0.100-rc.2')
-Check 'maui branch preview' 'release/11.0.1xx-preview7' (Get-MauiBranchFor '11.0.100-preview.7')
-Check 'maui branch release' 'net11.0'                   (Get-MauiBranchFor '11.0.100')
-Check 'maui branch alpha'   'main'                      (Get-MauiBranchFor '12.0.100-alpha.1')
-# an alpha band also reads the previous major's release branches (network: git ls-remote dotnet/maui); the newest
-# release branch is pinned to what exists today
-Check 'maui branches rc.2: the band''s branch only' 'release/11.0.1xx-rc2' ((Get-MauiBranchesFor '11.0.100-rc.2') -join ' ')
-Check 'maui branches alpha: main + previous major'  'main net11.0 release/11.0.1xx-rc2' ((Get-MauiBranchesFor '12.0.100-alpha.1') -join ' ')
+Check 'band 2xx daily: the build number is no lane' '11.0.200' (Get-Band '11.0.200-preview.26610.126')
+Check 'band servicing'   '11.0.100'           (Get-Band '11.0.102')
+Check 'bands for rc.2: its own' '11.0.100-rc.2' ((Get-BandsFor '11.0.100-rc.2') -join ' ')
+Check 'bands for 2xx: 1xx after it' '11.0.200 11.0.100' ((Get-BandsFor '11.0.200') -join ' ')
+Check 'bands for 2xx rc' '11.0.200-rc.1 11.0.100' ((Get-BandsFor '11.0.200-rc.1') -join ' ')
+function Lanes([string]$Label, [string[]]$Versions) { $l = Get-LanePattern $Label; -join ($Versions | ForEach-Object { if ($_ -match $l) { 'y' } else { 'n' } }) }
+Check 'lane rc.2: rc.2, not p2, rc.20 or a main build' 'yynnn' (Lanes 'rc.2' @('37.2.0-rc.2.84', '27.0.12212-net11-rc.2', '27.0.11720-net11-p2', '11.0.0-rc.20.1', '37.99.0-preview.1.4'))
+Check 'lane preview.2: preview.2 and -p2, not p20' 'yynn' (Lanes 'preview.2' @('11.0.100-preview.2.1', '27.0.11720-net11-p2', '27.0.1-net11-p20', '37.2.0-rc.2.84'))
+Check 'release band: no lane' '' (Get-LanePattern '')
+Check 'url version: daily' '12.0.100-alpha.1.5' (Get-UrlVersion 'https://x/Sdk/12.0.100-alpha.1.5/dotnet-sdk-12.0.100-alpha.1.5-linux-x64.tar.gz')
+Check 'url version: final number, with its build' '11.0.102 (build 11.0.102-servicing.5)' (Get-UrlVersion 'https://x/Sdk/11.0.102-servicing.5/dotnet-sdk-11.0.102-linux-x64.tar.gz')
 Check 'flat nuget.org'   'https://api.nuget.org/v3-flatcontainer' (Get-FlatUrl $nuget)
 Check 'flat dnceng'      'https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet11/nuget/v3/flat2' (Get-FlatUrl 'https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet11/nuget/v3/index.json')
 Check 'pick rc over preview' '11.0.0-rc.2.26504.105' (Select-HighestVersion @('11.0.0-preview.7.26471.7', '11.0.0-rc.2.26504.105', '11.0.0-rc.2.26480.1'))
@@ -67,21 +71,15 @@ Check 'newest public .NET 10 runtime (nuget.org)' '10.0.' $newest10.Substring(0,
 Check 'newest public .NET 10 runtime is a release' $false $newest10.Contains('-')
 Check 'no public .NET 99 runtime: empty, no error' '' (Get-NewestPublicRuntime 99)
 
-Write-Host '== channels from the builds table (network: GitHub; aka.ms versions may be unreachable)'
+Write-Host '== channels (network: GitHub and aka.ms; only the shape is checked)'
 $channels = Run (Get-Location).Path @('-ListChannels')
 $channels.Lines | ForEach-Object { Write-Host "     | $_" }
 Check 'exit code'          '0' $channels.ExitCode
 Check 'header'             ('{0,-20} {1}' -f 'channel', 'current daily SDK') $channels.Lines[0]
-Check 'rc2 channel listed'  '1' (CountMatching $channels.Lines '^11\.0\.1xx-rc2 ')
-Check 'main channel listed' '1' (CountMatching $channels.Lines '^11\.0\.1xx ')
+Check 'some channel has a daily' $true ((CountMatching ($channels.Lines | Select-Object -Skip 1) ' \d+\.\d+\.\d') -gt 0)
 Check 'channel names look like channels' '0' (CountMatching ($channels.Lines | Select-Object -Skip 1 | ForEach-Object { ($_ -split ' +')[0] }) '^(?!\d+\.\d+\.\dxx(-[a-z0-9]+)?$)')
 Check 'versions are versions or ?, never a web page' '0' (CountMatching ($channels.Lines | Select-Object -Skip 1 | ForEach-Object { ($_ -split ' +')[1] }) '^(?!(\?|\d+\.\d+\.\d+(-[A-Za-z0-9.]+)?)$)')
 Check 'channel_version: unknown channel gives ?' '?' (Get-ChannelVersion 'no.such.channel')
-$candidates = @(Get-ChannelCandidates)
-Check 'candidates: table channel'           '1' (CountMatching $candidates '^11\.0\.1xx-rc2$')
-Check 'candidates: Arcade name, next major' '1' (CountMatching $candidates '^12\.0\.1xx$')
-Check 'candidates: Arcade name, preview'    '1' (CountMatching $candidates '^11\.0\.1xx-preview7$')
-Check 'candidates: no old majors'           '0' (CountMatching $candidates '^\d\.')
 
 Write-Host '== channel required'
 $r = Run (Get-Location).Path @('-NoGlobalJson')
@@ -141,7 +139,7 @@ New-Item -ItemType File -Force -Path $fakeLog | Out-Null
 # an old global.json pinning another version, which must not disturb the run
 Set-Content -Path (Join-Path $root 'global.json') -Value '{ "sdk": { "version": "11.0.100-preview.7.26380.1", "paths": [ ".dotnet", "$host$" ] } }'
 
-$run1 = Run $root @('-SkipSdk', '-NoDefaultFeeds', '-MauiBranch', 'none', '-Feeds', $nuget, '-Workloads', 'android,maui-android,not-a-workload')
+$run1 = Run $root @('-SkipSdk', '-NoDefaultFeeds', '-MauiBranch', 'none', '-Feeds', $nuget, '-Workloads', 'android,maui-android')
 $run1.Lines | ForEach-Object { Write-Host "     | $_" }
 $bandDir = Join-Path $dotnetDir 'sdk-manifests/11.0.100-rc.1'
 Check 'exit code'            '0' $run1.ExitCode
@@ -160,7 +158,6 @@ $net10 = Get-Content -Raw (Get-ChildItem (Join-Path $bandDir 'microsoft.net.work
 Check 'net10 compat packs left at the manifest''s own public runtime' '10.0.12' (($net10.packs.PSObject.Properties.Value.version | Sort-Object -Unique) -join ' ')
 $calls = @(Get-Content $fakeLog)
 Check 'workload install call' "workload install android maui-android --skip-manifest-update --skip-sign-check --source $nuget" (@($calls | Where-Object { $_ -match 'workload install' } | ForEach-Object { ($_ -split ' :: ', 2)[1] }) -join '')
-Check 'workload no manifest defines is skipped' '1' (CountMatching $run1.Lines 'workload not-a-workload: no manifest of band 11\.0\.100-rc\.1 defines it, skipped')
 Check 'dotnet ran outside the repo dir' '0' (CountMatching $calls ('^' + [regex]::Escape($root) + ' ::'))
 Check 'workload clean + list called' '2' (CountMatching $calls 'workload (clean|list)')
 Check 'build servers shut down after a refresh' '1' (CountMatching $calls 'build-server shutdown')
@@ -208,16 +205,6 @@ Check 'compat override applied' '1' (CountMatching $run3.Lines '-> 10\.0\.5')
 Check 'global.json absolute path' ('"paths": [ "' + ($other -replace '\\', '/') + '", "$host$" ],') (@(Get-Content (Join-Path $root 'global.json') | Where-Object { $_ -match 'paths' } | ForEach-Object { $_.Trim() }) -join '')
 Remove-Item -Recurse -Force $other
 
-Write-Host "== feeds from dotnet/maui's NuGet.config, branch derived from the band (network: GitHub)"
-$run4 = Run $root @('-SkipSdk', '-NoDefaultFeeds', '-ManifestsOnly', '-NoGlobalJson', '-MauiBranch', 'release/11.0.1xx-rc2')
-$feedLines = @($run4.Lines | Where-Object { $_ -match '^  https://' })
-$feedLines | ForEach-Object { Write-Host "     | $_" }
-Check 'darc-pub macios feed found' '1' (CountMatching $feedLines 'darc-pub-dotnet-macios')
-Check 'dotnet11 feed found via NuGet.config' '1' (CountMatching $feedLines '/dotnet11/nuget')
-Check 'no dotnet10 feed' '0' (CountMatching $feedLines '/dotnet10')
-$run5 = Run $root @('-SkipSdk', '-ManifestsOnly', '-NoGlobalJson')
-Check 'auto branch (release/11.0.1xx-rc1) + default feed: exit code' '0' $run5.ExitCode
-
 Write-Host '== -ListWorkloads (manifests discovered on nuget.org, RC1 band, no SDK download)'
 $wm = Join-Path ([IO.Path]::GetTempPath()) ("nightly-wm-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $wm | Out-Null
@@ -237,7 +224,6 @@ Check 'list-workloads: abstract-only manifest says so' $true ($j -ge 0 -and $run
 Check 'list-workloads: no dotnet call' '0' @(Get-Content $fakeLog -ErrorAction SilentlyContinue).Count
 $run7 = Run $root @('-ListWorkloads')
 Check 'list-workloads without a channel: exit 1' '1' $run7.ExitCode
-Check 'auto branch: dotnet11 default feed present' '1' (CountMatching $run5.Lines '^  https://.*/dotnet11/nuget')
 
 Write-Host '== -Clean'
 Set-Content -Path (Join-Path $root 'global.json') -Value '{ "sdk": { "version": "x", "paths": [ ".dotnet", "$host$" ] } }'
@@ -258,6 +244,190 @@ Check 'clean by sdk/ marker: exit 0' '0' $c3.ExitCode
 Check 'unrelated global.json kept' $true (Test-Path (Join-Path $root 'global.json'))
 
 Remove-Item -Recurse -Force $root
+
+# ---- the feeds, GitHub and the SDK hosts, from a local server --------------------------------------------------------
+$srv = Join-Path ([IO.Path]::GetTempPath()) ("nightly-srv-" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path (Join-Path $srv 'www') | Out-Null
+$srv = PhysicalPath $srv; $www = Join-Path $srv 'www'
+# serves $www; /dnceng/down* answers 503
+$probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $probe.Start(); $port = $probe.LocalEndpoint.Port; $probe.Stop()
+$W = "http://localhost:$port"
+$listener = [Net.HttpListener]::new(); $listener.Prefixes.Add("$W/"); $listener.Start()
+$server = Start-ThreadJob -ArgumentList $listener, $www -ScriptBlock {
+  param($listener, $www)
+  while ($listener.IsListening) {
+    try { $c = $listener.GetContext() } catch { break }
+    $path = $c.Request.Url.AbsolutePath; $file = Join-Path $www $path.TrimStart('/')
+    if ($path.StartsWith('/dnceng/down')) { $c.Response.StatusCode = 503 }
+    elseif (Test-Path $file -PathType Leaf) {
+      $bytes = [IO.File]::ReadAllBytes($file)
+      $c.Response.ContentType = if ($file -match '\.(nupkg|gz|zip)$') { 'application/octet-stream' } else { 'text/plain' }
+      $c.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+    } else { $c.Response.StatusCode = 404 }
+    $c.Response.Close()
+  }
+}
+function Put([string]$Path, [string]$Text) { $p = Join-Path $www $Path; New-Item -ItemType Directory -Force -Path (Split-Path $p) | Out-Null; Set-Content -Path $p -Value $Text }
+function PackageDir([string]$Feed, [string]$Id) { if ($Feed -eq 'nuget.org') { "nuget.org/$Id" } else { "dnceng/$Feed/nuget/v3/flat2/$Id" } }
+# a package as the index of a feed (nuget.org or a dnceng name) shows it
+function Package([string]$Feed, [string]$Id, [string]$PackageVersion) {
+  $index = Join-Path $www "$(PackageDir $Feed $Id)/index.json"
+  $versions = @(if (Test-Path $index) { (Get-Content -Raw $index | ConvertFrom-Json).versions }) + $PackageVersion
+  Put "$(PackageDir $Feed $Id)/index.json" (@{ versions = $versions } | ConvertTo-Json)
+}
+# a manifest package, with the repository and commit of its .nuspec and its packs ("Id/Version")
+function Manifest([string]$Feed, [string]$Id, [string]$Band, [string]$PackageVersion, [string]$WorkloadIds, [string]$Repo, [string]$Sha, [string[]]$Packs) {
+  $pkg = "$Id.manifest-$Band"; Package $Feed $pkg $PackageVersion
+  $d = "$(PackageDir $Feed $pkg)/$PackageVersion"
+  $source = if ($Repo) { "<repository type=`"git`" url=`"https://github.com/$Repo`" branch=`"b`" commit=`"$Sha`" />" } else { '' }
+  Put "$d/$pkg.nuspec" "<package><metadata><id>$pkg</id>$source</metadata></package>"
+  $packsJson = [ordered]@{}
+  foreach ($p in $Packs) { $name, $v = $p -split '/'; $packsJson[$name] = @{ kind = 'sdk'; version = $v } }
+  if ($Packs) { $packsJson['Aliased.Pack'] = @{ kind = 'sdk'; version = '1.0.0'; 'alias-to' = @{ 'osx-arm64' = 'Real.Pack.osx' } } }
+  $workloadsJson = [ordered]@{}; foreach ($w in $WorkloadIds -split ' ') { $workloadsJson[$w] = @{} }
+  $content = Join-Path $srv 'pkg/data'; New-Item -ItemType Directory -Force -Path $content | Out-Null
+  Set-Content -Path (Join-Path $content 'WorkloadManifest.json') -Value (@{ version = $PackageVersion; workloads = $workloadsJson; packs = $packsJson } | ConvertTo-Json -Depth 5)
+  $nupkg = Join-Path $www "$d/$pkg.$PackageVersion.nupkg"
+  [IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $srv 'pkg'), $nupkg)
+}
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$A = 'aaaaaaaa11111111111111111111111111111111'; $B = 'bbbbbbbb22222222222222222222222222222222'; $C = 'cccccccc33333333333333333333333333333333'
+$sdk = 'microsoft.net.sdk'; $mono = 'microsoft.net.workload.mono.toolchain.current'
+foreach ($f in 'dotnet11', 'dotnet12', 'general-testing', 'darc-pub-dotnet-dotnet-aaaaaaaa', 'darc-pub-dotnet-dotnet-aaaaaaaa-1', 'darc-pub-dotnet-macios-cccccccc', 'darc-pub-dotnet-maui-bbbbbbbb') { Put "dnceng/$f/nuget/v3/index.json" '{}' }
+Manifest 'nuget.org' "$sdk.android" '11.0.100' '37.2.65' 'android' 'dotnet/android' $A
+Manifest 'nuget.org' "$sdk.ios" '11.0.100' '27.2.40' 'ios'
+Manifest 'nuget.org' "$sdk.maui" '11.0.100' '11.0.0' 'maui maui-android'
+Manifest 'nuget.org' $mono '11.0.100' '11.0.101' 'wasm-tools'
+# a maui with a pack next to it, one of a previous major on an isolated feed its NuGet.config names, and one nowhere
+foreach ($f in 'dotnet11', 'general-testing') { Package $f 'real.pack.osx' '1.0.0'; Package $f 'microsoft.maui.sdk' '11.0.30' }
+Package 'darc-pub-dotnet-macios-cccccccc' 'microsoft.ios.sdk.net10' '26.5.1'
+$mauiPacks = 'Microsoft.Maui.Sdk/11.0.30', 'Microsoft.iOS.Sdk.net10/26.5.1'
+Manifest 'dotnet11' "$sdk.maui" '11.0.100' '11.0.30-ci.inflight.1' 'maui maui-android' 'dotnet/maui' $B ($mauiPacks + 'Not.Anywhere/1.2.3')
+Manifest 'general-testing' "$sdk.maui" '12.0.100-alpha.1' '12.0.0-ci.main.1' 'maui' 'dotnet/maui' $B $mauiPacks
+Manifest 'dotnet12' "$sdk.ios" '12.0.100-alpha.1' '27.2.9-net12-p1' 'ios'
+Put "raw/dotnet/maui/$B/NuGet.config" (('darc-pub-dotnet-macios-cccccccc', 'darc-pub-dotnet-macios-gone0000', 'dotnet10' | ForEach-Object { "<add key=`"$_`" value=`"https://pkgs.dev.azure.com/dnceng/public/_packaging/$_/nuget/v3/index.json`" />" }) -join "`n")
+Put 'nuget.org/microsoft.netcore.app.ref/index.json' '{"versions":["10.0.16","11.0.1"]}'
+# the script in a child pwsh, with every service replaced by the local one
+function LocalRun([string]$WorkingDirectory, [hashtable]$Options) {
+  $wrapper = Join-Path $srv 'run.ps1'
+  $assign = @($Options.GetEnumerator() | ForEach-Object { $v = if ($_.Value -is [bool]) { '$' + $_.Value } else { "'" + $_.Value + "'" }; '$' + $_.Key + ' = ' + $v }) -join "`n"
+  Set-Content -Path $wrapper -Value @"
+. '$Script' -DefineOnly
+`$Dnceng = '$W/dnceng'; `$NugetOrg = '$W/nuget.org/index.json'; `$NugetOrgFlat = '$W/nuget.org'; `$RawGithub = '$W/raw'; `$SdkHosts = @('$W/released', '$W/daily'); `$RetryDelay = 0
+$assign
+try { Invoke-Main } catch { Write-Host `$_; exit 1 }
+"@
+  $out = New-TemporaryFile
+  $p = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-NonInteractive', '-File', $wrapper) -WorkingDirectory $WorkingDirectory -RedirectStandardOutput $out -PassThru -Wait -NoNewWindow
+  $lines = @(Get-Content $out); Remove-Item $out -Force
+  [pscustomobject]@{ Lines = $lines; Text = ($lines -join "`n"); ExitCode = $p.ExitCode }
+}
+# an SDK folder as the archive leaves it, with a fake dotnet
+function New-FakeSdk([string]$Path, [string]$SdkVersion, [string]$Commit, [string]$Runtime) {
+  New-Item -ItemType Directory -Force -Path (Join-Path $Path "sdk/$SdkVersion"), (Join-Path $Path "shared/Microsoft.NETCore.App/$Runtime") | Out-Null
+  Set-Content -Path (Join-Path $Path "sdk/$SdkVersion/.version") -Value "$Commit`n$SdkVersion"
+  Set-Content -Path (Join-Path $Path "sdk/$SdkVersion/KnownWorkloadManifests.txt") -Value "Microsoft.NET.Sdk.Android`nMicrosoft.NET.Sdk.iOS`nMicrosoft.NET.Sdk.Maui`nMicrosoft.NET.Workload.Mono.ToolChain.Current"
+  Set-Content -Path (Join-Path $Path "sdk/$SdkVersion/Microsoft.NETCoreSdk.BundledVersions.props") -Value "<Project><PropertyGroup><BundledNETCoreAppPackageVersion>$Runtime</BundledNETCoreAppPackageVersion></PropertyGroup></Project>"
+  if ($IsWindows) { Set-Content -Path (Join-Path $Path 'dotnet.cmd') -Value "@echo off`r`necho %*>> `"%FAKE_LOG%`"`r`n" -Encoding ascii }
+  else { Set-Content -Path (Join-Path $Path 'dotnet') -Value "#!/usr/bin/env bash`necho `"`$*`" >> `"`$FAKE_LOG`""; & chmod +x (Join-Path $Path 'dotnet') }
+}
+# a manifest already in the folder
+function Add-Bundled([string]$Path, [string]$Band, [string]$Id, [string]$ManifestVersion, [string]$Workload) {
+  $d = Join-Path $Path "sdk-manifests/$Band/$Id/$ManifestVersion"; New-Item -ItemType Directory -Force -Path $d | Out-Null
+  Set-Content -Path (Join-Path $d 'WorkloadManifest.json') -Value "{ `"version`": `"$ManifestVersion`", `"workloads`": { `"$Workload`": {} } }"
+}
+function Folders([string]$Path) { (@(Get-ChildItem $Path -Directory -ErrorAction SilentlyContinue | ForEach-Object Name | Sort-Object)) -join ' ' }
+function Calls { @(Get-Content $env:FAKE_LOG) }
+# the feeds of the last workload install, by name
+function Sources {
+  $call = @(Calls | Where-Object { $_ -like 'workload install*' })[-1]
+  ([regex]::Matches($call, '--source (\S+)') | ForEach-Object { ($_.Groups[1].Value.Substring($W.Length + 1) -replace '^dnceng/', '').Split('/')[0] }) -join ' '
+}
+function New-Project([string]$Name) { $p = Join-Path $srv $Name; New-Item -ItemType Directory -Force -Path $p | Out-Null; Set-Content -Path $env:FAKE_LOG -Value '' -NoNewline; $p }
+$env:FAKE_LOG = Join-Path $srv 'calls.log'
+
+Write-Host '== servicing SDK (final version number): provenance feeds, nothing downgraded'
+$p = New-Project 'svc'; $d = Join-Path $p '.dotnet'; $m = Join-Path $d 'sdk-manifests/11.0.100'
+New-FakeSdk $d '11.0.102' $A '11.0.2'
+Add-Bundled $d '11.0.100' $mono '11.0.102' 'wasm-tools'; Add-Bundled $d '11.0.100' $mono '11.0.101' 'wasm-tools'
+Add-Bundled $d '11.0.100' "$sdk.ios" '27.2.50' 'ios'; Add-Bundled $d '11.0.100' "$sdk.android" '37.2.10' 'android'
+$r = LocalRun $p @{ SkipSdk = $true; Workloads = 'maui,android' }
+$r.Lines | ForEach-Object { Write-Host "     | $_" }
+Check 'exit code' '0' $r.ExitCode
+Check 'the SDK''s own runtime manifest stays, alone, though nuget.org has another' '11.0.102' (Folders "$m/$mono")
+Check 'a bundled manifest newer than the feeds'' is kept' '27.2.50' (Folders "$m/$sdk.ios")
+Check 'an older bundled manifest is replaced' '37.2.65' (Folders "$m/$sdk.android")
+Check 'the newest maui, from dotnet11' '11.0.30-ci.inflight.1' (Folders "$m/$sdk.maui")
+Check 'sources: the feeds of the SDK''s commit and the one with the pack the others lack' 'nuget.org dotnet11 darc-pub-dotnet-dotnet-aaaaaaaa darc-pub-dotnet-dotnet-aaaaaaaa-1 darc-pub-dotnet-macios-cccccccc' (Sources)
+Check 'a pack that is nowhere is reported, and only that' '      ! not.anywhere 1.2.3 is on none of the feeds: a workload that needs it will not install' (@($r.Lines | Where-Object { $_ -match '  ! ' }) -join '|')
+$r = LocalRun $p @{ SkipSdk = $true; Workloads = 'maui,android' }
+Check 'second run: nothing changes' '3' (CountMatching $r.Lines '\(present\)')
+
+Write-Host '== a workload no manifest defines, a feed that is down: the run ends, nothing installed'
+Set-Content -Path $env:FAKE_LOG -Value '' -NoNewline; $before = Get-Content -Raw (Join-Path $p 'global.json')
+$r = LocalRun $p @{ SkipSdk = $true; Workloads = 'maui,no-such,nor-this' }
+Check 'undefined workload: exit 1' '1' $r.ExitCode
+Check 'undefined workload: named, with what there is' '1' (CountMatching $r.Lines 'defines: no-such, nor-this\. Nothing was installed; the workloads it has: android ios maui maui-android wasm-tools')
+Check 'undefined workload: no dotnet call' '0' @(Calls).Count
+Check 'undefined workload: global.json untouched' $before (Get-Content -Raw (Join-Path $p 'global.json'))
+$r = LocalRun $p @{ SkipSdk = $true; Workloads = 'maui'; Feeds = "$W/dnceng/down/nuget/v3/index.json" }
+Check 'feed down (503): exit 1' '1' $r.ExitCode
+Check 'feed down: says which and why' '1' (CountMatching $r.Lines 'no usable answer from .*/dnceng/down/.*HTTP 503')
+Check 'feed down: no dotnet call' '0' @(Calls).Count
+Check 'feed down: manifests untouched' '37.2.65' (Folders "$m/$sdk.android")
+
+Write-Host '== -MauiBranch, -NoDefaultFeeds'
+$r = LocalRun $p @{ SkipSdk = $true; NoDefaultFeeds = $true; Feeds = "$W/nuget.org/index.json"; MauiBranch = $B; Workloads = 'maui' }
+Check 'branch feeds added, no provenance, no default feeds' 'darc-pub-dotnet-macios-cccccccc nuget.org' (Sources)
+$r = LocalRun $p @{ SkipSdk = $true; MauiBranch = 'no-such-branch' }
+Check 'unknown branch: exit 1' '1' $r.ExitCode
+
+Write-Host '== 11.0.2xx: the 11.0.100 manifests until the band has its own'
+$p = New-Project '2xx'; $d = Join-Path $p '.dotnet'
+New-FakeSdk $d '11.0.200-preview.26610.126' $C '11.0.0'; Add-Bundled $d '11.0.100' "$sdk.maui" '11.0.0' 'maui'
+$r = LocalRun $p @{ SkipSdk = $true; Workloads = 'maui' }
+Check 'exit code' '0' $r.ExitCode
+Check 'band' "SDK 11.0.200-preview.26610.126 (band 11.0.200) in $d" (@($r.Lines | Where-Object { $_ -like 'SDK *' }) -join '')
+Check 'maui updated in the 11.0.100 folder' '11.0.30-ci.inflight.1' (Folders "$d/sdk-manifests/11.0.100/$sdk.maui")
+Check 'no empty 11.0.200 folder' '11.0.100' (Folders "$d/sdk-manifests")
+Check 'maui installed' '1' (CountMatching (Calls) '^workload install maui ')
+Manifest 'dotnet11' "$sdk.maui" '11.0.200' '11.0.200-own' 'maui'
+$r = LocalRun $p @{ SkipSdk = $true; Workloads = 'maui' }
+Check 'its own band wins once published' '11.0.200-own' (Folders "$d/sdk-manifests/11.0.200/$sdk.maui")
+
+Write-Host '== alpha: maui only exists as a CI build'
+$p = New-Project 'alpha'; $d = Join-Path $p '.dotnet'
+New-FakeSdk $d '12.0.100-alpha.1.26615.101' $C '12.0.0-alpha.1.26615.101'; Add-Bundled $d '11.0.100-rc.1' "$sdk.maui" '11.0.0-rc.1.9' 'maui'
+$r = LocalRun $p @{ SkipSdk = $true; Workloads = 'maui,ios' }
+Check 'exit code' '0' $r.ExitCode
+Check 'maui from the CI feed' '1' (CountMatching $r.Lines "$sdk\.maui: 12\.0\.0-ci\.main\.1  \(general-testing\)")
+Check 'the CI feed is a source because a manifest came from it' 'nuget.org dotnet12 general-testing darc-pub-dotnet-macios-cccccccc' (Sources)
+Check 'the older band''s maui is left alone' '11.0.0-rc.1.9' (Folders "$d/sdk-manifests/11.0.100-rc.1/$sdk.maui")
+Manifest 'general-testing' "$sdk.maui" '12.0.100-alpha.1' '12.0.0-ci.main.2' 'maui'
+$r = LocalRun $p @{ SkipSdk = $true; Workloads = 'maui' }
+Check 'a newer CI build replaces the one in the folder' '12.0.0-ci.main.2' (Folders "$d/sdk-manifests/12.0.100-alpha.1/$sdk.maui")
+
+Write-Host '== the same SDK version built again'
+$p = New-Project 'rebuild'; $d = Join-Path $p '.dotnet'
+$ext = if ($IsWindows) { 'zip' } else { 'tar.gz' }
+Put 'daily/Sdk/11.0.102-servicing.2/productCommit-linux-x64.txt' "sdk_commit=`"$A`" sdk_version=`"11.0.102`""
+New-FakeSdk (Join-Path $srv 'archive') '11.0.102' $A '11.0.2'
+& tar -caf (Join-Path $www "daily/Sdk/11.0.102-servicing.2/dotnet-sdk-11.0.102-$(Get-Rid).$ext") -C (Join-Path $srv 'archive') .
+New-FakeSdk $d '11.0.102' $C '11.0.2'
+$pack = Join-Path $d 'packs/Some.Runtime.Pack'; $record = Join-Path $d 'metadata/workloads/InstalledPacks/v1/Some.Runtime.Pack'
+New-Item -ItemType Directory -Force -Path "$pack/11.0.2", "$pack/10.0.16", "$record/11.0.2", (Join-Path $d 'sdk/11.0.101') | Out-Null
+$r = LocalRun $p @{ Version = '11.0.102-servicing.2'; ManifestsOnly = $true }
+Check 'exit code' '0' $r.ExitCode
+Check 'said so' '1' (CountMatching $r.Lines "is the build of commit cccccccc, today's is aaaaaaaa: replacing it")
+Check 'the new build is in place' $A (Get-Content (Join-Path $d 'sdk/11.0.102/.version') -TotalCount 1)
+Check 'packs and records of the old build removed, others kept' '10.0.16|' "$(Folders $pack)|$(Folders $record)"
+Check 'another SDK in the folder kept' '11.0.101 11.0.102' (Folders (Join-Path $d 'sdk'))
+$r = LocalRun $p @{ Version = '11.0.102-servicing.2'; ManifestsOnly = $true }
+Check 'same build again: kept' '0|1' "$(CountMatching $r.Lines 'replacing it')|$(CountMatching $r.Lines 'is already installed')"
+$r = LocalRun $p @{ Version = '9.9.999'; ManifestsOnly = $true }
+Check 'a build that does not exist: exit 1' '1' $r.ExitCode
+$listener.Stop(); Remove-Job $server -Force; Remove-Item -Recurse -Force $srv
+
 Write-Host ''
 Write-Host "passed: $script:pass  failed: $script:fail"
 if ($script:fail -ne 0) { exit 1 }

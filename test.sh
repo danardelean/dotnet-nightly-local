@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Tests for install.sh that need no Microsoft download: the pure functions, then end-to-end runs on a
-# fake SDK folder (a fake `dotnet` that logs its calls) with the real RC1-band manifests from nuget.org, and the feed
-# discovery from dotnet/maui's NuGet.config. Needs curl, unzip, perl, python3 and access to nuget.org and GitHub.
+# Tests for install.sh that need no Microsoft download: the pure functions, end-to-end runs on fake SDK folders (a fake
+# `dotnet` that logs its calls) with the real RC1-band manifests from nuget.org, and the same against a local server that
+# stands for the feeds, GitHub and the SDK hosts. Nothing depends on which channels exist or what they publish today.
+# Needs curl, unzip, perl, python3 and access to nuget.org and GitHub.
 #   ./test.sh
 set -uo pipefail
 SCRIPT="${1:-$(dirname "$0")/install.sh}"
@@ -25,14 +26,17 @@ check "band 2xx"         "11.0.200-rc.1"      "$(band_of 11.0.201-rc.1.26500.1)"
 check "label rc.2"       "rc.2"               "$(label_of 11.0.100-rc.2)"
 check "label none"       ""                   "$(label_of 11.0.100)"
 check "major"            "11"                 "$(major_of 11.0.100-rc.2.26504.105)"
-check "maui branch rc.2"   "release/11.0.1xx-rc2"      "$(maui_branch_for 11.0.100-rc.2)"
-check "maui branch preview" "release/11.0.1xx-preview7" "$(maui_branch_for 11.0.100-preview.7)"
-check "maui branch release" "net11.0"                  "$(maui_branch_for 11.0.100)"
-check "maui branch alpha"  "main"                      "$(maui_branch_for 12.0.100-alpha.1)"
-# an alpha band also reads the previous major's release branches (network: git ls-remote dotnet/maui); the newest
-# release branch is pinned to what exists today
-check "maui branches rc.2: the band's branch only" "release/11.0.1xx-rc2" "$(maui_branches_for 11.0.100-rc.2 | tr '\n' ' ' | sed 's/ $//')"
-check "maui branches alpha: main + previous major"  "main net11.0 release/11.0.1xx-rc2" "$(maui_branches_for 12.0.100-alpha.1 | tr '\n' ' ' | sed 's/ $//')"
+check "band 2xx daily: the build number is no lane" "11.0.200" "$(band_of 11.0.200-preview.26610.126)"
+check "band servicing"   "11.0.100"           "$(band_of 11.0.102)"
+check "bands for rc.2: its own"   "11.0.100-rc.2"     "$(bands_for 11.0.100-rc.2 | tr '\n' ' ' | sed 's/ $//')"
+check "bands for 2xx: 1xx after it" "11.0.200 11.0.100" "$(bands_for 11.0.200 | tr '\n' ' ' | sed 's/ $//')"
+check "bands for 2xx rc" "11.0.200-rc.1 11.0.100" "$(bands_for 11.0.200-rc.1 | tr '\n' ' ' | sed 's/ $//')"
+lanes() { local l="$1" v; shift; for v in "$@"; do echo "$v" | grep -q -E -- "$(lane_pattern "$l")" && printf 'y' || printf 'n'; done; }
+check "lane rc.2: rc.2, not p2, rc.20 or a main build" "yynnn" "$(lanes rc.2 37.2.0-rc.2.84 27.0.12212-net11-rc.2 27.0.11720-net11-p2 11.0.0-rc.20.1 37.99.0-preview.1.4)"
+check "lane preview.2: preview.2 and -p2, not p20"     "yynn"  "$(lanes preview.2 11.0.100-preview.2.1 27.0.11720-net11-p2 27.0.1-net11-p20 37.2.0-rc.2.84)"
+check "release band: no lane" "" "$(lane_pattern "")"
+check "url_version: daily"     "12.0.100-alpha.1.5" "$(url_version https://x/Sdk/12.0.100-alpha.1.5/dotnet-sdk-12.0.100-alpha.1.5-linux-x64.tar.gz)"
+check "url_version: final number, with its build" "11.0.102 (build 11.0.102-servicing.5)" "$(url_version https://x/Sdk/11.0.102-servicing.5/dotnet-sdk-11.0.102-linux-x64.tar.gz)"
 check "flat nuget.org"   "https://api.nuget.org/v3-flatcontainer" "$(flat https://api.nuget.org/v3/index.json)"
 check "flat dnceng"      "https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet11/nuget/v3/flat2" "$(flat https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet11/nuget/v3/index.json)"
 check "pick rc over preview" "11.0.0-rc.2.26504.105	B" "$(printf '11.0.0-preview.7.26471.7\tA\n11.0.0-rc.2.26504.105\tB\n11.0.0-rc.2.26480.1\tC\n' | pick_highest)"
@@ -45,17 +49,11 @@ check "newest public .NET 10 runtime is a release" "" "$(newest_public_runtime 1
 # a major with no release yet (the previous major of an alpha SDK): empty, and not a pipefail exit
 check "no public .NET 99 runtime: empty, no failure" "ok:" "$(r="$(newest_public_runtime 99)" && echo "ok:$r")"
 
-echo "== channels from the builds table (network: GitHub; aka.ms versions may be unreachable)"
+echo "== channels (network: GitHub and aka.ms; only the shape is checked)"
 channels="$("$SCRIPT" --list-channels 2>&1)"
 echo "$channels" | sed 's/^/     | /'
 check "header"            "channel              current daily SDK" "$(echo "$channels" | head -1)"
-candidates="$(channel_candidates)"
-check "candidates: table channel"        "1" "$(echo "$candidates" | grep -c -x '11.0.1xx-rc2')"
-check "candidates: Arcade name, next major" "1" "$(echo "$candidates" | grep -c -x '12.0.1xx')"
-check "candidates: Arcade name, preview"  "1" "$(echo "$candidates" | grep -c -x '11.0.1xx-preview7')"
-check "candidates: no old majors"         "0" "$(echo "$candidates" | grep -c -E '^[0-9]\.')"
-check "rc2 channel listed" "1" "$(echo "$channels" | grep -c '^11.0.1xx-rc2 ')"
-check "main channel listed" "1" "$(echo "$channels" | grep -c '^11.0.1xx ')"
+check "some channel has a daily" "yes" "$(echo "$channels" | tail -n +2 | grep -q -v ' ?$' && echo yes)"
 check "channel names look like channels" "" "$(echo "$channels" | tail -n +2 | cut -d' ' -f1 | grep -v -E '^[0-9]+\.[0-9]+\.[0-9]xx(-[a-z0-9]+)?$' || true)"
 check "versions are versions or ?, never a web page" "" "$(echo "$channels" | tail -n +2 | awk '{print $2}' | grep -v -E '^(\?|[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?)$' || true)"
 check "channel_version: unknown channel gives ?" "?" "$(channel_version no.such.channel)"
@@ -110,7 +108,7 @@ export FAKE_LOG="$root/dotnet-calls.log"; : > "$FAKE_LOG"
 # an old global.json pinning another version, which must not disturb the run
 echo '{ "sdk": { "version": "11.0.100-preview.7.26380.1", "paths": [ ".dotnet", "$host$" ] } }' > global.json
 
-run1="$("$SCRIPT" --skip-sdk --no-default-feeds --maui-branch none --feeds https://api.nuget.org/v3/index.json --workloads android,maui-android,not-a-workload 2>&1)"; rc=$?
+run1="$("$SCRIPT" --skip-sdk --no-default-feeds --maui-branch none --feeds https://api.nuget.org/v3/index.json --workloads android,maui-android 2>&1)"; rc=$?
 echo "$run1" | sed 's/^/     | /'
 check "exit code"            "0" "$rc"
 check "SDK picked (newest in folder, not the pinned one)" "SDK $SDKV (band 11.0.100-rc.1) in $root/.dotnet" "$(echo "$run1" | grep '^SDK ')"
@@ -126,7 +124,6 @@ check "install state pins removed (every architecture folder)" "0" "$(find .dotn
 check "net10 compat manifest is public already (no patch line)" "0" "$(echo "$run1" | grep -c 'compat manifest')"
 check "net10 compat packs left at the manifest's own public runtime" "10.0.12" "$(python3 -I -c 'import json,sys; print(" ".join(sorted({p["version"] for p in json.load(open(sys.argv[1]))["packs"].values()})))' .dotnet/sdk-manifests/11.0.100-rc.1/microsoft.net.workload.mono.toolchain.net10/*/WorkloadManifest.json)"
 check "workload install call" "workload install android maui-android --skip-manifest-update --skip-sign-check --source https://api.nuget.org/v3/index.json" "$(grep -o 'workload install.*' "$FAKE_LOG")"
-check "workload no manifest defines is skipped" "1" "$(echo "$run1" | grep -c 'workload not-a-workload: no manifest of band 11.0.100-rc.1 defines it, skipped')"
 check "dotnet ran outside the repo dir" "0" "$(grep -c "^$root ::" "$FAKE_LOG")"
 check "workload clean + list called" "2" "$(grep -c 'workload clean\|workload list' "$FAKE_LOG")"
 check "build servers shut down after a refresh" "1" "$(grep -c 'build-server shutdown' "$FAKE_LOG")"
@@ -168,16 +165,6 @@ check "compat override applied" "1" "$(echo "$run3" | grep -c -- '-> 10.0.5')"
 check "global.json absolute path" "\"paths\": [ \"$other\", \"\$host\$\" ]," "$(grep paths global.json | sed 's/^ *//')"
 rm -rf "${other:?}"
 
-echo "== feeds from dotnet/maui's NuGet.config, branch derived from the band (network: GitHub)"
-run4="$("$SCRIPT" --skip-sdk --no-default-feeds --manifests-only --no-global-json --maui-branch release/11.0.1xx-rc2 2>&1 | sed -n '/^Feeds:/,/^Manifests (/p')"
-echo "$run4" | sed 's/^/     | /'
-check "darc-pub macios feed found" "1" "$(echo "$run4" | grep -c 'darc-pub-dotnet-macios')"
-check "dotnet11 feed found via NuGet.config" "1" "$(echo "$run4" | grep -c '/dotnet11/nuget')"
-check "no dotnet10 feed" "0" "$(echo "$run4" | grep -c '/dotnet10')"
-run5="$("$SCRIPT" --skip-sdk --manifests-only --no-global-json 2>&1)"; rc=$?
-check "auto branch (release/11.0.1xx-rc1) + default feed: exit code" "0" "$rc"
-check "auto branch: dotnet11 default feed present" "1" "$(echo "$run5" | sed -n '/^Feeds:/,/^Manifests (/p' | grep -c '/dotnet11/nuget')"
-
 echo "== --list-workloads (manifests discovered on nuget.org, RC1 band, no SDK download)"
 wm="$(mktemp -d)"
 printf '{\n  // a comment\n  "workloads": {\n    "maui": { "packs": [ "a", ], },\n    "runtimes-x": { "abstract": true, },\n  },\n}\n' > "$wm/WorkloadManifest.json"
@@ -214,5 +201,172 @@ check "clean by sdk/ marker: exit 0" "0" "$rc"
 check "unrelated global.json kept" "global.json" "$(ls global.json)"
 
 cd /; rm -rf "${root:?}"
+
+# ---- the feeds, GitHub and the SDK hosts, from a local server --------------------------------------------------------
+srv="$(mktemp -d)"; srv="$(cd "$srv" && pwd -P)"; mkdir -p "$srv/www"
+cat > "$srv/server.py" <<'PY'
+# serves ./www; /dnceng/down* answers 503; the port goes to ./port
+import functools, http.server, os, sys
+os.chdir(sys.argv[1])
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/dnceng/down"): self.send_error(503)
+        else: super().do_GET()
+    def log_message(self, *a): pass
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory="www"))
+with open("port.tmp", "w") as f: f.write(str(server.server_port))
+os.rename("port.tmp", "port")
+server.serve_forever()
+PY
+python3 -I "$srv/server.py" "$srv" & server=$!
+trap 'kill "$server" 2>/dev/null' EXIT
+for _ in $(seq 50); do [ -f "$srv/port" ] && break; sleep 0.1; done
+W="http://127.0.0.1:$(cat "$srv/port")"
+feed() { mkdir -p "$srv/www/dnceng/$1/nuget/v3" && echo '{}' > "$srv/www/dnceng/$1/nuget/v3/index.json"; }
+cat > "$srv/manifest.py" <<'PY'
+# manifest.py WWW FEED ID BAND VERSION "WORKLOADS" [REPO SHA "PACK/VERSION ..."]: a manifest package on FEED (nuget.org or
+# a dnceng name); manifest.py WWW FEED ID VERSION: only the index entry of another package
+import json, os, sys, zipfile
+www, feed, ident = sys.argv[1:4]
+pkg, version = (ident, sys.argv[4]) if len(sys.argv) == 5 else (f"{ident}.manifest-{sys.argv[4]}", sys.argv[5])
+d = f"{www}/nuget.org/{pkg}" if feed == "nuget.org" else f"{www}/dnceng/{feed}/nuget/v3/flat2/{pkg}"
+os.makedirs(f"{d}/{version}", exist_ok=True)
+index = f"{d}/index.json"
+versions = json.load(open(index))["versions"] if os.path.exists(index) else []
+with open(index, "w") as f: json.dump({"versions": versions + [version]}, f)
+if len(sys.argv) == 5: sys.exit()
+workloads = sys.argv[6]
+repo, sha, packs = (sys.argv[7:10] + ["", "", ""])[:3]
+packs = {p.split("/")[0]: {"kind": "sdk", "version": p.split("/")[1]} for p in packs.split()}
+if packs: packs["Aliased.Pack"] = {"kind": "sdk", "version": "1.0.0", "alias-to": {"osx-arm64": "Real.Pack.osx"}}
+source = f'<repository type="git" url="https://github.com/{repo}" branch="b" commit="{sha}" />' if repo else ""
+with open(f"{d}/{version}/{pkg}.nuspec", "w") as f: f.write(f"<package><metadata><id>{pkg}</id>{source}</metadata></package>")
+with zipfile.ZipFile(f"{d}/{version}/{pkg}.{version}.nupkg", "w") as z:
+    z.writestr("data/WorkloadManifest.json", json.dumps({"version": version, "workloads": {w: {} for w in workloads.split()}, "packs": packs}))
+PY
+manifest() { python3 -I "$srv/manifest.py" "$srv/www" "$@"; }
+package() { manifest "$@"; }   # FEED ID VERSION
+A=aaaaaaaa11111111111111111111111111111111; B=bbbbbbbb22222222222222222222222222222222; C=cccccccc33333333333333333333333333333333
+sdk=microsoft.net.sdk; mono=microsoft.net.workload.mono.toolchain.current
+for f in dotnet11 dotnet12 general-testing darc-pub-dotnet-dotnet-aaaaaaaa darc-pub-dotnet-dotnet-aaaaaaaa-1 darc-pub-dotnet-macios-cccccccc darc-pub-dotnet-maui-bbbbbbbb; do feed $f; done
+manifest nuget.org $sdk.android 11.0.100 37.2.65 "android" dotnet/android $A
+manifest nuget.org $sdk.ios 11.0.100 27.2.40 "ios"
+manifest nuget.org $sdk.maui 11.0.100 11.0.0 "maui maui-android"
+manifest nuget.org $mono 11.0.100 11.0.101 "wasm-tools"
+# a maui with a pack next to it, one of a previous major on an isolated feed its NuGet.config names, and one nowhere
+package dotnet11 real.pack.osx 1.0.0; package general-testing real.pack.osx 1.0.0
+package dotnet11 microsoft.maui.sdk 11.0.30; package general-testing microsoft.maui.sdk 11.0.30
+package darc-pub-dotnet-macios-cccccccc microsoft.ios.sdk.net10 26.5.1
+mauipacks="Microsoft.Maui.Sdk/11.0.30 Microsoft.iOS.Sdk.net10/26.5.1"
+manifest dotnet11 $sdk.maui 11.0.100 11.0.30-ci.inflight.1 "maui maui-android" dotnet/maui $B "$mauipacks Not.Anywhere/1.2.3"
+manifest general-testing $sdk.maui 12.0.100-alpha.1 12.0.0-ci.main.1 "maui" dotnet/maui $B "$mauipacks"
+manifest dotnet12 $sdk.ios 12.0.100-alpha.1 27.2.9-net12-p1 "ios"
+mkdir -p "$srv/www/raw/dotnet/maui/$B"
+for f in darc-pub-dotnet-macios-cccccccc darc-pub-dotnet-macios-gone0000 dotnet10; do
+  echo "<add key=\"$f\" value=\"https://pkgs.dev.azure.com/dnceng/public/_packaging/$f/nuget/v3/index.json\" />"; done > "$srv/www/raw/dotnet/maui/$B/NuGet.config"
+mkdir -p "$srv/www/nuget.org/microsoft.netcore.app.ref" && echo '{"versions":["10.0.16","11.0.1"]}' > "$srv/www/nuget.org/microsoft.netcore.app.ref/index.json"
+# the script's main, with every service replaced by the local one
+local_run() { ( DNCENG="$W/dnceng"; NUGET_ORG="$W/nuget.org/index.json"; NUGET_ORG_FLAT="$W/nuget.org"; RAW_GITHUB="$W/raw"; SDK_HOSTS=("$W/released" "$W/daily")
+  INSTALL_SCRIPT_URL="$W/dotnet-install.sh"; RETRY_DELAY=0; set -euo pipefail; main "$@" ) 2>&1; }
+# fake_sdk DIR VERSION COMMIT RUNTIME: an SDK folder as the archive leaves it, with a fake dotnet
+fake_sdk() {
+  mkdir -p "$1/sdk/$2" "$1/shared/Microsoft.NETCore.App/$4"
+  printf '%s\n%s\n' "$3" "$2" > "$1/sdk/$2/.version"
+  printf 'Microsoft.NET.Sdk.Android\nMicrosoft.NET.Sdk.iOS\nMicrosoft.NET.Sdk.Maui\nMicrosoft.NET.Workload.Mono.ToolChain.Current\n' > "$1/sdk/$2/KnownWorkloadManifests.txt"
+  echo "<Project><PropertyGroup><BundledNETCoreAppPackageVersion>$4</BundledNETCoreAppPackageVersion></PropertyGroup></Project>" > "$1/sdk/$2/Microsoft.NETCoreSdk.BundledVersions.props"
+  printf '#!/usr/bin/env bash\necho "$*" >> "$FAKE_LOG"\n' > "$1/dotnet"; chmod +x "$1/dotnet"
+}
+# bundled DIR BAND ID VERSION WORKLOAD: a manifest already in the folder
+bundled() { mkdir -p "$1/sdk-manifests/$2/$3/$4" && echo "{ \"version\": \"$4\", \"workloads\": { \"$5\": {} } }" > "$1/sdk-manifests/$2/$3/$4/WorkloadManifest.json"; }
+export FAKE_LOG="$srv/calls.log"
+# the feeds of the last workload install, by name
+sources() { grep '^workload install' "$FAKE_LOG" | tail -1 | grep -o -- '--source [^ ]*' | sed -E "s#--source $W/##; s#^dnceng/##; s#/.*##" | tr '\n' ' ' | sed 's/ $//'; }
+
+echo "== servicing SDK (final version number): provenance feeds, nothing downgraded"
+p="$srv/svc"; mkdir -p "$p"; cd "$p"; : > "$FAKE_LOG"
+fake_sdk .dotnet 11.0.102 $A 11.0.2
+bundled .dotnet 11.0.100 $mono 11.0.102 wasm-tools; bundled .dotnet 11.0.100 $mono 11.0.101 wasm-tools
+bundled .dotnet 11.0.100 $sdk.ios 27.2.50 ios; bundled .dotnet 11.0.100 $sdk.android 37.2.10 android
+out="$(local_run --skip-sdk --workloads maui,android)"; rc=$?
+echo "$out" | sed 's/^/     | /'
+m=.dotnet/sdk-manifests/11.0.100
+check "exit code" "0" "$rc"
+check "the SDK's own runtime manifest stays, alone, though nuget.org has another" "11.0.102" "$(ls $m/$mono)"
+check "a bundled manifest newer than the feeds' is kept" "27.2.50" "$(ls $m/$sdk.ios)"
+check "an older bundled manifest is replaced" "37.2.65" "$(ls $m/$sdk.android)"
+check "the newest maui, from dotnet11" "11.0.30-ci.inflight.1" "$(ls $m/$sdk.maui)"
+check "sources: the feeds of the SDK's commit and the one with the pack the others lack" \
+  "nuget.org dotnet11 darc-pub-dotnet-dotnet-aaaaaaaa darc-pub-dotnet-dotnet-aaaaaaaa-1 darc-pub-dotnet-macios-cccccccc" "$(sources)"
+check "a pack that is nowhere is reported, and only that" "      ! not.anywhere 1.2.3 is on none of the feeds: a workload that needs it will not install" "$(echo "$out" | grep '  ! ')"
+out="$(local_run --skip-sdk --workloads maui,android)"
+check "second run: nothing changes" "3" "$(echo "$out" | grep -c '(present)')"
+
+echo "== a workload no manifest defines, a feed that is down: the run ends, nothing installed"
+: > "$FAKE_LOG"; cp global.json before.json
+out="$(local_run --skip-sdk --workloads maui,no-such,nor-this)"; rc=$?
+check "undefined workload: exit 1" "1" "$rc"
+check "undefined workload: named, with what there is" "1" "$(echo "$out" | grep -c 'defines: no-such, nor-this\. Nothing was installed; the workloads it has: android ios maui maui-android wasm-tools')"
+check "undefined workload: no dotnet call" "0" "$(wc -l < "$FAKE_LOG" | tr -d ' ')"
+check "undefined workload: global.json untouched" "" "$(diff global.json before.json)"
+out="$(local_run --skip-sdk --workloads maui --feeds "$W/dnceng/down/nuget/v3/index.json")"; rc=$?
+check "feed down (503): exit 1" "1" "$rc"
+check "feed down: says which and why" "1" "$(echo "$out" | grep -c 'no usable answer from .*/dnceng/down/.*HTTP 503')"
+check "feed down: no dotnet call" "0" "$(wc -l < "$FAKE_LOG" | tr -d ' ')"
+check "feed down: manifests untouched" "37.2.65" "$(ls $m/$sdk.android)"
+
+echo "== --maui-branch, --no-default-feeds"
+: > "$FAKE_LOG"
+out="$(local_run --skip-sdk --no-default-feeds --feeds "$W/nuget.org/index.json" --maui-branch $B --workloads maui)"
+check "branch feeds added, no provenance, no default feeds" "darc-pub-dotnet-macios-cccccccc nuget.org" "$(sources)"
+out="$(local_run --skip-sdk --maui-branch no-such-branch)"; rc=$?
+check "unknown branch: exit 1" "1" "$rc"
+
+echo "== 11.0.2xx: the 11.0.100 manifests until the band has its own"
+p="$srv/2xx"; mkdir -p "$p"; cd "$p"; : > "$FAKE_LOG"
+fake_sdk .dotnet 11.0.200-preview.26610.126 $C 11.0.0; bundled .dotnet 11.0.100 $sdk.maui 11.0.0 maui
+out="$(local_run --skip-sdk --workloads maui)"; rc=$?
+check "exit code" "0" "$rc"
+check "band" "SDK 11.0.200-preview.26610.126 (band 11.0.200) in $p/.dotnet" "$(echo "$out" | grep '^SDK ')"
+check "maui updated in the 11.0.100 folder" "11.0.30-ci.inflight.1" "$(ls .dotnet/sdk-manifests/11.0.100/$sdk.maui)"
+check "no empty 11.0.200 folder" "11.0.100" "$(ls .dotnet/sdk-manifests)"
+check "maui installed" "1" "$(grep -c '^workload install maui ' "$FAKE_LOG")"
+manifest dotnet11 $sdk.maui 11.0.200 11.0.200-own maui
+out="$(local_run --skip-sdk --workloads maui)"
+check "its own band wins once published" "11.0.200-own" "$(ls .dotnet/sdk-manifests/11.0.200/$sdk.maui)"
+
+echo "== alpha: maui only exists as a CI build"
+p="$srv/alpha"; mkdir -p "$p"; cd "$p"; : > "$FAKE_LOG"
+fake_sdk .dotnet 12.0.100-alpha.1.26615.101 $C 12.0.0-alpha.1.26615.101; bundled .dotnet 11.0.100-rc.1 $sdk.maui 11.0.0-rc.1.9 maui
+out="$(local_run --skip-sdk --workloads maui,ios)"; rc=$?
+check "exit code" "0" "$rc"
+check "maui from the CI feed" "1" "$(echo "$out" | grep -c "$sdk.maui: 12.0.0-ci.main.1  (general-testing)")"
+check "the CI feed is a source because a manifest came from it" "nuget.org dotnet12 general-testing darc-pub-dotnet-macios-cccccccc" "$(sources)"
+check "the older band's maui is left alone" "11.0.0-rc.1.9" "$(ls .dotnet/sdk-manifests/11.0.100-rc.1/$sdk.maui)"
+manifest general-testing $sdk.maui 12.0.100-alpha.1 12.0.0-ci.main.2 maui
+out="$(local_run --skip-sdk --workloads maui)"
+check "a newer CI build replaces the one in the folder" "12.0.0-ci.main.2" "$(ls .dotnet/sdk-manifests/12.0.100-alpha.1/$sdk.maui)"
+
+echo "== the same SDK version built again"
+p="$srv/rebuild"; mkdir -p "$p"; cd "$p"; : > "$FAKE_LOG"
+build="$srv/www/daily/Sdk/11.0.102-servicing.2"; mkdir -p "$build"
+echo "sdk_commit=\"$A\" sdk_version=\"11.0.102\"" > "$build/productCommit-linux-x64.txt"
+# a dotnet-install that leaves a version it finds alone, as the real one does
+{ echo 'while [ $# -gt 0 ]; do case "$1" in --install-dir) d="$2"; shift ;; esac; shift; done'
+  echo '[ -d "$d/sdk/11.0.102" ] && { echo "already installed"; exit 0; }'; declare -f fake_sdk; echo "fake_sdk \"\$d\" 11.0.102 $A 11.0.2"; } > "$srv/www/dotnet-install.sh"
+fake_sdk .dotnet 11.0.102 $C 11.0.2
+record=.dotnet/metadata/workloads/InstalledPacks/v1/Some.Runtime.Pack
+mkdir -p .dotnet/packs/Some.Runtime.Pack/11.0.2 .dotnet/packs/Some.Runtime.Pack/10.0.16 $record/11.0.2 .dotnet/sdk/11.0.101
+out="$(local_run --version 11.0.102-servicing.2 --manifests-only)"; rc=$?
+check "exit code" "0" "$rc"
+check "said so" "1" "$(echo "$out" | grep -c 'is the build of commit cccccccc, today.s is aaaaaaaa: replacing it')"
+check "the new build is in place" "$A" "$(head -1 .dotnet/sdk/11.0.102/.version)"
+check "packs and records of the old build removed, others kept" "10.0.16" "$(ls .dotnet/packs/Some.Runtime.Pack; ls $record)"
+check "another SDK in the folder kept" "11.0.101 11.0.102" "$(ls .dotnet/sdk | tr '\n' ' ' | sed 's/ $//')"
+out="$(local_run --version 11.0.102-servicing.2 --manifests-only)"
+check "same build again: kept" "0" "$(echo "$out" | grep -c 'replacing it')"
+out="$(local_run --version 9.9.999 --manifests-only)"; rc=$?
+check "a build that does not exist: exit 1" "1" "$rc"
+cd /; kill "$server" 2>/dev/null; wait "$server" 2>/dev/null; rm -rf "${srv:?}"
+
 echo; echo "passed: $pass  failed: $fail"
 [ "$fail" = 0 ]
