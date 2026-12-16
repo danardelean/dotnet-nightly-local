@@ -663,12 +663,14 @@ function Remove-Build([string]$InstallDir, [string]$SdkVersion) {
     if (Test-Path $d.FullName) { Remove-Item -Recurse -Force $d.FullName }
   }
 }
+$script:InstalledSdkVersion = ''
 function Install-Sdk([string]$InstallDir, [string]$Work) {
   $rid = Get-Rid; $ext = if ($IsWindows) { 'zip' } else { 'tar.gz' }
   $base = Get-RequestedUrl
   $build = Get-Build $base
   if (-not $build) { Fail "no build information in $base" }
   $sdkVersion = $build.Version
+  $script:InstalledSdkVersion = $sdkVersion
   $installed = Get-InstalledCommit $InstallDir $sdkVersion
   if ($installed -eq $build.Commit -or ($installed -eq '' -and (Test-Path (Join-Path $InstallDir "sdk/$sdkVersion")))) { Write-Log "SDK $sdkVersion is already installed."; return }
   if ($installed) {
@@ -736,14 +738,18 @@ function Invoke-Main {
     if (-not $SkipSdk) { Install-Sdk $dirAbs $work }
     $dotnetExe = Get-DotnetExe $dirAbs
     if (-not (Test-Path $dotnetExe)) { Fail "no dotnet in $dirAbs" }
-    # The newest SDK in the folder, from the folder itself: `dotnet --version` would obey a global.json pinned to an older one
-    $sdkVersion = Get-NewestDir (Join-Path $dirAbs 'sdk')
+    # The SDK this run installed (an explicit -Version stays selected when a newer build is in the folder); with -SkipSdk
+    # the newest one in the folder, read from the folder: `dotnet --version` would obey a global.json pinned to an older one
+    $sdkVersion = if (-not $SkipSdk -and $script:InstalledSdkVersion) { $script:InstalledSdkVersion } else { Get-NewestDir (Join-Path $dirAbs 'sdk') }
     if (-not $sdkVersion) { Fail "no SDK in $dirAbs/sdk" }
+    if (-not (Test-Path (Join-Path $dirAbs "sdk/$sdkVersion"))) { Fail "SDK $sdkVersion is not in $dirAbs/sdk" }
     $band = Get-Band $sdkVersion; $major = Get-Major $sdkVersion; $prev = $major - 1
     $manifestsRoot = Join-Path $dirAbs 'sdk-manifests'
     Write-Log "SDK $sdkVersion (band $band) in $dirAbs"
     # dotnet commands run from an empty directory: a global.json up the tree would select another SDK
     $runDir = Join-Path $work 'run'; New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+    # ... whose global.json selects this SDK: otherwise the newest SDK in the folder would answer
+    Set-Content -Path (Join-Path $runDir 'global.json') -Value "{ `"sdk`": { `"version`": `"$sdkVersion`" } }" -Encoding utf8
     function Invoke-Dotnet([string[]]$Arguments, [switch]$IgnoreFailure) {
       Push-Location $runDir
       try {
@@ -854,13 +860,24 @@ function Invoke-Main {
 
     # ---- 6. Prune ----------------------------------------------------------------------------------------------------
     if ($Prune) {
-      foreach ($sub in 'sdk', 'shared/Microsoft.NETCore.App', 'shared/Microsoft.AspNetCore.App', 'host/fxr') {
-        $p = Join-Path $dirAbs $sub
-        if (-not (Test-Path $p)) { continue }
-        $keep = Get-NewestDir $p
-        foreach ($d in Get-ChildItem -Path $p -Directory) {
-          if ($d.Name -ne $keep) { Write-Log "  pruning $sub/$($d.Name)"; Remove-Item -Recurse -Force $d.FullName }
+      # SDKs older than the selected one; a newer one stays
+      foreach ($d in Get-ChildItem -Path (Join-Path $dirAbs 'sdk') -Directory) {
+        if ($d.Name -ne $sdkVersion -and (Compare-Version $d.Name $sdkVersion) -lt 0) {
+          Write-Log "  pruning sdk/$($d.Name)"; Remove-Item -Recurse -Force $d.FullName
         }
+      }
+      # runtimes and hosts: the newest of each, but only when the selected SDK is the newest, as an older SDK runs on its own
+      if ((Get-NewestDir (Join-Path $dirAbs 'sdk')) -eq $sdkVersion) {
+        foreach ($sub in 'shared/Microsoft.NETCore.App', 'shared/Microsoft.AspNetCore.App', 'host/fxr') {
+          $p = Join-Path $dirAbs $sub
+          if (-not (Test-Path $p)) { continue }
+          $keep = Get-NewestDir $p
+          foreach ($d in Get-ChildItem -Path $p -Directory) {
+            if ($d.Name -ne $keep) { Write-Log "  pruning $sub/$($d.Name)"; Remove-Item -Recurse -Force $d.FullName }
+          }
+        }
+      } else {
+        Write-Log "  runtimes kept: SDK $sdkVersion is not the newest in $dirAbs"
       }
     }
 

@@ -65,6 +65,10 @@ Check 'pick core'        '27.0.12211-net11-rc.2' (Select-HighestVersion @('26.5.
 Check 'pick release > rc' '11.0.0'            (Select-HighestVersion @('11.0.0-rc.2.26504.105', '11.0.0'))
 Check 'pick build number' '11.0.100-rc.2.26502.119' (Select-HighestVersion @('11.0.100-rc.2.26425.128', '11.0.100-rc.2.26502.119'))
 Check 'pick empty'       ''                   (Select-HighestVersion @())
+$spaced = Join-Path ([IO.Path]::GetTempPath()) ("nightly-space-" + [Guid]::NewGuid().ToString('N'))
+foreach ($v in '11.0.100-rc.2.1', '11.0.100-rc.2.10', '11.0.100-rc.2.9') { New-Item -ItemType Directory -Force -Path (Join-Path $spaced "2026 Projects/sdk/$v") | Out-Null }
+Check 'Get-NewestDir: a space in the path' '11.0.100-rc.2.10' (Get-NewestDir (Join-Path $spaced '2026 Projects/sdk'))
+Remove-Item -Recurse -Force $spaced
 Check 'pick keeps the feed' 'B' (Select-Highest @([pscustomobject]@{ Version = '1.0.0-rc.1'; Feed = 'A' }, [pscustomobject]@{ Version = '1.0.0-rc.2'; Feed = 'B' })).Feed
 $newest10 = Get-NewestPublicRuntime 10
 Check 'newest public .NET 10 runtime (nuget.org)' '10.0.' $newest10.Substring(0, 5)
