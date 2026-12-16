@@ -301,6 +301,22 @@ check "a pack that is nowhere is reported, and only that" "      ! not.anywhere 
 out="$(local_run --skip-sdk --workloads maui,android)"
 check "second run: nothing changes" "3" "$(echo "$out" | grep -c '(present)')"
 
+echo "== NuGet.config: the same feeds, its own package folder"
+config() { python3 -I -c 'import sys, xml.etree.ElementTree as e; t = e.parse(sys.argv[1]).getroot(); print(" ".join(a.get("key") for a in t.find("packageSources")), "|", t.find("config/add").get("value"))' "$1"; }
+check "written: the feeds of the install, packages inside the folder" "nuget.org dotnet11 darc-pub-dotnet-dotnet-aaaaaaaa darc-pub-dotnet-dotnet-aaaaaaaa-1 darc-pub-dotnet-macios-cccccccc | .dotnet/nuget-packages" "$(config NuGet.config)"
+echo '<configuration />' > mine.config; mkdir -p "$srv/mine" "$srv/none"; cp -R .dotnet "$srv/mine/"; cp -R .dotnet "$srv/none/"; mv mine.config "$srv/mine/nuget.config"
+out="$(cd "$srv/mine" && local_run --skip-sdk --manifests-only)"
+check "one that is not ours: untouched" "<configuration />" "$(cat "$srv/mine/nuget.config")"
+check "one that is not ours: what to add is printed" "1 1" "$(echo "$out" | grep -c '<add key="dotnet11" value="http') $(echo "$out" | grep -c 'globalPackagesFolder" value=".dotnet/nuget-packages"')"
+out="$(cd "$srv/none" && local_run --skip-sdk --manifests-only --no-nuget-config)"
+check "--no-nuget-config: global.json only" ".dotnet global.json" "$(ls -A "$srv/none" | tr '\n' ' ' | sed 's/ $//')"
+rm -f "$srv/none/global.json"; out="$(cd "$srv/none" && local_run --skip-sdk --manifests-only --no-global-json)"
+check "--no-global-json: neither" ".dotnet" "$(ls -A "$srv/none")"
+out="$(cd "$srv/mine" && local_run --clean)"
+check "--clean keeps one that is not ours" "nuget.config" "$(ls -A "$srv/mine")"
+cp -R "$p" "$srv/ours"; out="$(cd "$srv/ours" && local_run --clean)"
+check "--clean removes ours" "" "$(ls -A "$srv/ours")"
+
 echo "== a workload no manifest defines, a feed that is down: the run ends, nothing installed"
 : > "$FAKE_LOG"; cp global.json before.json
 out="$(local_run --skip-sdk --workloads maui,no-such,nor-this)"; rc=$?
@@ -355,12 +371,14 @@ echo "sdk_commit=\"$A\" sdk_version=\"11.0.102\"" > "$build/productCommit-linux-
   echo '[ -d "$d/sdk/11.0.102" ] && { echo "already installed"; exit 0; }'; declare -f fake_sdk; echo "fake_sdk \"\$d\" 11.0.102 $A 11.0.2"; } > "$srv/www/dotnet-install.sh"
 fake_sdk .dotnet 11.0.102 $C 11.0.2
 record=.dotnet/metadata/workloads/InstalledPacks/v1/Some.Runtime.Pack
-mkdir -p .dotnet/packs/Some.Runtime.Pack/11.0.2 .dotnet/packs/Some.Runtime.Pack/10.0.16 $record/11.0.2 .dotnet/sdk/11.0.101
+mkdir -p .dotnet/packs/Some.Runtime.Pack/11.0.2 .dotnet/packs/Some.Runtime.Pack/10.0.16 $record/11.0.2 .dotnet/sdk/11.0.101 \
+  .dotnet/nuget-packages/microsoft.netcore.app.ref/11.0.2 .dotnet/nuget-packages/microsoft.netcore.app.ref/1.0.0
 out="$(local_run --version 11.0.102-servicing.2 --manifests-only)"; rc=$?
 check "exit code" "0" "$rc"
 check "said so" "1" "$(echo "$out" | grep -c 'is the build of commit cccccccc, today.s is aaaaaaaa: replacing it')"
 check "the new build is in place" "$A" "$(head -1 .dotnet/sdk/11.0.102/.version)"
 check "packs and records of the old build removed, others kept" "10.0.16" "$(ls .dotnet/packs/Some.Runtime.Pack; ls $record)"
+check "its packages in the folder's cache removed too" "1.0.0" "$(ls .dotnet/nuget-packages/microsoft.netcore.app.ref)"
 check "another SDK in the folder kept" "11.0.101 11.0.102" "$(ls .dotnet/sdk | tr '\n' ' ' | sed 's/ $//')"
 out="$(local_run --version 11.0.102-servicing.2 --manifests-only)"
 check "same build again: kept" "0" "$(echo "$out" | grep -c 'replacing it')"

@@ -363,6 +363,27 @@ Check 'a pack that is nowhere is reported, and only that' '      ! not.anywhere 
 $r = LocalRun $p @{ SkipSdk = $true; Workloads = 'maui,android' }
 Check 'second run: nothing changes' '3' (CountMatching $r.Lines '\(present\)')
 
+Write-Host '== NuGet.config: the same feeds, its own package folder'
+function ConfigOf([string]$Path) { $x = [xml](Get-Content -Raw $Path); "$(($x.configuration.packageSources.add | ForEach-Object key) -join ' ') | $($x.configuration.config.add.value)" }
+function Entries([string]$Path) { (@(Get-ChildItem $Path -Force | ForEach-Object Name | Sort-Object)) -join ' ' }
+Check 'written: the feeds of the install, packages inside the folder' 'nuget.org dotnet11 darc-pub-dotnet-dotnet-aaaaaaaa darc-pub-dotnet-dotnet-aaaaaaaa-1 darc-pub-dotnet-macios-cccccccc | .dotnet/nuget-packages' (ConfigOf (Join-Path $p 'NuGet.config'))
+$mine = Join-Path $srv 'mine'; $none = Join-Path $srv 'none'; $ours = Join-Path $srv 'ours'
+foreach ($x in $mine, $none) { New-Item -ItemType Directory -Force -Path $x | Out-Null; Copy-Item -Recurse $d $x }
+Copy-Item -Recurse $p $ours
+Set-Content -Path (Join-Path $mine 'nuget.config') -Value '<configuration />'
+$r = LocalRun $mine @{ SkipSdk = $true; ManifestsOnly = $true }
+Check 'one that is not ours: untouched' '<configuration />' (Get-Content (Join-Path $mine 'nuget.config'))
+Check 'one that is not ours: what to add is printed' '1 1' "$(CountMatching $r.Lines '<add key="dotnet11" value="http') $(CountMatching $r.Lines 'globalPackagesFolder" value="\.dotnet/nuget-packages"')"
+$r = LocalRun $none @{ SkipSdk = $true; ManifestsOnly = $true; NoNugetConfig = $true }
+Check '-NoNugetConfig: global.json only' '.dotnet global.json' (Entries $none)
+Remove-Item (Join-Path $none 'global.json')
+$r = LocalRun $none @{ SkipSdk = $true; ManifestsOnly = $true; NoGlobalJson = $true }
+Check '-NoGlobalJson: neither' '.dotnet' (Entries $none)
+$r = LocalRun $mine @{ Clean = $true }
+Check '-Clean keeps one that is not ours' 'nuget.config' (Entries $mine)
+$r = LocalRun $ours @{ Clean = $true }
+Check '-Clean removes ours' '' (Entries $ours)
+
 Write-Host '== a workload no manifest defines, a feed that is down: the run ends, nothing installed'
 Set-Content -Path $env:FAKE_LOG -Value '' -NoNewline; $before = Get-Content -Raw (Join-Path $p 'global.json')
 $r = LocalRun $p @{ SkipSdk = $true; Workloads = 'maui,no-such,nor-this' }
@@ -415,12 +436,13 @@ New-FakeSdk (Join-Path $srv 'archive') '11.0.102' $A '11.0.2'
 & tar -caf (Join-Path $www "daily/Sdk/11.0.102-servicing.2/dotnet-sdk-11.0.102-$(Get-Rid).$ext") -C (Join-Path $srv 'archive') .
 New-FakeSdk $d '11.0.102' $C '11.0.2'
 $pack = Join-Path $d 'packs/Some.Runtime.Pack'; $record = Join-Path $d 'metadata/workloads/InstalledPacks/v1/Some.Runtime.Pack'
-New-Item -ItemType Directory -Force -Path "$pack/11.0.2", "$pack/10.0.16", "$record/11.0.2", (Join-Path $d 'sdk/11.0.101') | Out-Null
+New-Item -ItemType Directory -Force -Path "$pack/11.0.2", "$pack/10.0.16", "$record/11.0.2", (Join-Path $d 'sdk/11.0.101'), (Join-Path $d 'nuget-packages/microsoft.netcore.app.ref/11.0.2'), (Join-Path $d 'nuget-packages/microsoft.netcore.app.ref/1.0.0') | Out-Null
 $r = LocalRun $p @{ Version = '11.0.102-servicing.2'; ManifestsOnly = $true }
 Check 'exit code' '0' $r.ExitCode
 Check 'said so' '1' (CountMatching $r.Lines "is the build of commit cccccccc, today's is aaaaaaaa: replacing it")
 Check 'the new build is in place' $A (Get-Content (Join-Path $d 'sdk/11.0.102/.version') -TotalCount 1)
 Check 'packs and records of the old build removed, others kept' '10.0.16|' "$(Folders $pack)|$(Folders $record)"
+Check 'its packages in the folder''s cache removed too' '1.0.0' (Folders (Join-Path $d 'nuget-packages/microsoft.netcore.app.ref'))
 Check 'another SDK in the folder kept' '11.0.101 11.0.102' (Folders (Join-Path $d 'sdk'))
 $r = LocalRun $p @{ Version = '11.0.102-servicing.2'; ManifestsOnly = $true }
 Check 'same build again: kept' '0|1' "$(CountMatching $r.Lines 'replacing it')|$(CountMatching $r.Lines 'is already installed')"

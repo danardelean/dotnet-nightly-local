@@ -38,6 +38,10 @@ How it works
      for the new .NET anyway.
   5. Packs: `dotnet workload install` with --skip-manifest-update (exactly the manifests placed above) from the same
      feeds plus nuget.org. `dotnet workload clean` drops packs of replaced manifests.
+  6. NuGet.config: a restore needs the same feeds, and its packages go to DIR/nuget-packages instead of the cache of the
+     whole machine: before its release day a servicing runtime already has its final version number, and a copy of it left
+     in that cache would later stand in for the released one. An existing NuGet.config is left alone (what to add to it is
+     printed).
 
 .PARAMETER Dir
 Install folder (default: ./.dotnet).
@@ -63,7 +67,9 @@ nor the CI feed.
 Runtime version for the previous major's compat manifests. By default they are patched only when the runtime they
 reference is not on nuget.org yet, to the newest one that is; an explicit version is always applied.
 .PARAMETER NoGlobalJson
-Do not write global.json in the current directory.
+Do not write global.json, nor NuGet.config, in the current directory.
+.PARAMETER NoNugetConfig
+Do not write NuGet.config in the current directory.
 .PARAMETER SkipSdk
 Do not (re)install the SDK; use the newest one already in DIR.
 .PARAMETER ManifestsOnly
@@ -97,6 +103,7 @@ param(
   [switch]$NoDefaultFeeds,
   [string]$CompatRuntime = '',
   [switch]$NoGlobalJson,
+  [switch]$NoNugetConfig,
   [switch]$SkipSdk,
   [switch]$ManifestsOnly,
   [switch]$Prune,
@@ -241,6 +248,35 @@ function Update-CompatManifests([string]$InstallDir, [int]$Prev, [string]$Runtim
       }
     }
   }
+}
+
+# NuGet.config in the current directory, for restores with the SDK in REL (the folder as global.json names it). Only a
+# file this script wrote is replaced.
+$NugetConfigMark = 'Written by dotnet-nightly-local'
+function Get-NugetConfig { Get-ChildItem -Path (Get-Location).Path -File -Force | Where-Object { $_.Name -eq 'nuget.config' } | Select-Object -First 1 }
+function Write-NugetConfig([string]$Rel, $FeedList) {
+  $have = Get-NugetConfig
+  $sources = @($FeedList | ForEach-Object { "    <add key=`"$(Get-FeedName $_)`" value=`"$_`" />" }) -join "`n"
+  if ($have -and -not ([string](Get-Content -Raw $have.FullName)).Contains($NugetConfigMark)) {
+    Write-Log "$($have.Name) is yours and stays as it is. A restore with this SDK needs these in its <packageSources>:`n$sources"
+    Write-Log "  and, to keep the packages of this build out of the machine's cache, in its <config>:"
+    Write-Log "    <add key=`"globalPackagesFolder`" value=`"$Rel/nuget-packages`" />"
+    return
+  }
+  $xml = @"
+<?xml version="1.0" encoding="utf-8"?>
+<!-- $NugetConfigMark for the SDK in ${Rel}: every run writes it again, the clean option removes it -->
+<configuration>
+  <config>
+    <add key="globalPackagesFolder" value="$Rel/nuget-packages" />
+  </config>
+  <packageSources>
+$sources
+  </packageSources>
+</configuration>
+"@
+  Set-Content -Path $(if ($have) { $have.FullName } else { Join-Path (Get-Location).Path 'NuGet.config' }) -Value $xml -Encoding utf8
+  Write-Log "NuGet.config: $($FeedList.Count) feeds, packages in $Rel/nuget-packages"
 }
 
 # Highest version folder under PATH
@@ -594,6 +630,11 @@ function Invoke-Main {
       Remove-Item -Force $globalJson
       Write-Log "Removed global.json (it pointed at $rel)"
     }
+    $config = Get-NugetConfig
+    if ($config -and ([string](Get-Content -Raw $config.FullName)).Contains("$NugetConfigMark for the SDK in ${rel}:")) {
+      Remove-Item -Force $config.FullName
+      Write-Log "Removed $($config.Name) (written for $rel)"
+    }
     return
   }
   if (-not $SkipSdk -and -not $Channel -and -not $Version) {
@@ -724,7 +765,7 @@ function Invoke-Main {
       }
     }
 
-    # ---- 7. global.json ----------------------------------------------------------------------------------------------
+    # ---- 7. global.json, NuGet.config ----------------------------------------------------------------------------------------------
     if (-not $NoGlobalJson) {
       $cwd = (Get-Location).Path
       $rel = $dirAbs
@@ -741,6 +782,7 @@ function Invoke-Main {
 "@
       Set-Content -Path (Join-Path $cwd 'global.json') -Value $json -Encoding utf8
       Write-Log "global.json: SDK $sdkVersion from $rel"
+      if (-not $NoNugetConfig) { Write-NugetConfig $rel $feedList }
     }
     Write-Log "Manifests in ${manifestsRoot}:"
     foreach ($b in $bandDirs) {
@@ -749,7 +791,6 @@ function Invoke-Main {
       }
     }
     Write-Log "Workload commands look at the folder of the dotnet that runs them: use $dotnetExe workload list (builds need nothing)."
-    Write-Log "If a restore fails with NU1102 on packages of this SDK's version, list its feed in a NuGet.config next to the project: $Dnceng/dotnet$major/nuget/v3/index.json"
   } finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
   }
