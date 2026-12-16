@@ -29,7 +29,8 @@
 #       --compat-runtime VER  runtime version for the previous major's compat manifests. By default they are patched
 #                             only when the runtime they reference is not on nuget.org yet, to the newest one that is;
 #                             an explicit VER is always applied
-#       --no-global-json      do not write global.json in the current directory
+#       --no-global-json      do not write global.json, nor NuGet.config, in the current directory
+#       --no-nuget-config     do not write NuGet.config in the current directory
 #       --skip-sdk            do not (re)install the SDK; use the newest one already in DIR
 #       --manifests-only      stop after placing the manifests (no workload install)
 #       --prune               remove older SDK, runtime and host versions from DIR
@@ -58,6 +59,10 @@
 #      for the new .NET anyway.
 #   5. Packs: `dotnet workload install` with --skip-manifest-update (exactly the manifests placed above) from the same
 #      feeds plus nuget.org. `dotnet workload clean` drops packs of replaced manifests.
+#   6. NuGet.config: a restore needs the same feeds, and its packages go to DIR/nuget-packages instead of the cache of the
+#      whole machine: before its release day a servicing runtime already has its final version number, and a copy of it left
+#      in that cache would later stand in for the released one. An existing NuGet.config is left alone (what to add to it is
+#      printed).
 set -euo pipefail
 
 INSTALL_SCRIPT_URL="https://builds.dotnet.microsoft.com/dotnet/scripts/v1/dotnet-install.sh"
@@ -251,6 +256,34 @@ remove_build() {
   local dir="${1:?}" version="${2:?}" runtime
   runtime="$(sed -n 's/.*<BundledNETCoreAppPackageVersion>\([^<]*\)<.*/\1/p' "$dir/sdk/$version/Microsoft.NETCoreSdk.BundledVersions.props" 2>/dev/null | head -1)"
   find "$dir" -type d \( -name "$version" -o -name "${runtime:-$version}" \) -prune -exec rm -rf {} +
+}
+
+# NuGet.config in the current directory, for restores with the SDK in REL (the folder as global.json names it). Only a
+# file this script wrote is replaced. Reads feeds from the caller.
+NUGET_CONFIG_MARK="Written by dotnet-nightly-local"
+nuget_config() { ls | grep -i -x 'nuget\.config' | head -1 || true; }
+write_nuget_config() {
+  local rel="$1" have f sources=""; have="$(nuget_config)"
+  for f in "${feeds[@]}"; do sources="$sources
+    <add key=\"$(feed_name "$f")\" value=\"$f\" />"; done
+  if [ -n "$have" ] && ! grep -q -F -- "$NUGET_CONFIG_MARK" "$have"; then
+    log "$have is yours and stays as it is. A restore with this SDK needs these in its <packageSources>:$sources"
+    log "  and, to keep the packages of this build out of the machine's cache, in its <config>:"
+    log "    <add key=\"globalPackagesFolder\" value=\"$rel/nuget-packages\" />"
+    return 0
+  fi
+  cat > "${have:-NuGet.config}" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<!-- $NUGET_CONFIG_MARK for the SDK in $rel: every run writes it again, the clean option removes it -->
+<configuration>
+  <config>
+    <add key="globalPackagesFolder" value="$rel/nuget-packages" />
+  </config>
+  <packageSources>$sources
+  </packageSources>
+</configuration>
+XML
+  log "NuGet.config: ${#feeds[@]} feeds, packages in $rel/nuget-packages"
 }
 
 # Highest version folder under DIR/<sub>
@@ -467,7 +500,7 @@ show_workloads() {
 
 main() {
   local dir="./.dotnet" channel="" quality="daily" version="" workloads="" maui_branch="none"
-  local extra_feeds="" default_feeds=1 compat_runtime="" global_json=1 skip_sdk=0 manifests_only=0 prune=0 clean=0 list_workloads=0
+  local extra_feeds="" default_feeds=1 compat_runtime="" global_json=1 nuget_config=1 skip_sdk=0 manifests_only=0 prune=0 clean=0 list_workloads=0
   while [ $# -gt 0 ]; do
     case "$1" in
       -d|--dir) dir="$2"; shift 2 ;;
@@ -480,6 +513,7 @@ main() {
       --no-default-feeds) default_feeds=0; shift ;;
       --compat-runtime) compat_runtime="$2"; shift 2 ;;
       --no-global-json) global_json=0; shift ;;
+      --no-nuget-config) nuget_config=0; shift ;;
       --skip-sdk) skip_sdk=1; shift ;;
       --manifests-only) manifests_only=1; shift ;;
       --prune) prune=1; shift ;;
@@ -504,6 +538,11 @@ main() {
     if [ -f global.json ] && grep -q -F -- "\"$rel\"" global.json; then
       rm -f global.json
       log "Removed global.json (it pointed at $rel)"
+    fi
+    local config; config="$(nuget_config)"
+    if [ -n "$config" ] && grep -q -F -- "$NUGET_CONFIG_MARK for the SDK in $rel:" "$config"; then
+      rm -f "$config"
+      log "Removed $config (written for $rel)"
     fi
     return 0
   fi
@@ -658,7 +697,7 @@ main() {
     done
   fi
 
-  # ---- 7. global.json ----------------------------------------------------------------------------------------------------
+  # ---- 7. global.json, NuGet.config ----------------------------------------------------------------------------------------------------
   if [ "$global_json" = 1 ]; then
     local rel="$dir"
     case "$dir" in "$PWD"/*) rel="${dir#"$PWD"/}" ;; esac
@@ -672,6 +711,7 @@ main() {
 }
 JSON
     log "global.json: SDK $sdk_version from $rel"
+    [ "$nuget_config" = 0 ] || write_nuget_config "$rel"
   fi
   log "Manifests in $dir/sdk-manifests:"
   for b in $(bands_for "$band"); do
@@ -680,7 +720,6 @@ JSON
     done
   done
   log "Workload commands look at the folder of the dotnet that runs them: use $dir/dotnet workload list (builds need nothing)."
-  log "If a restore fails with NU1102 on packages of this SDK's version, list its feed in a NuGet.config next to the project: $DNCENG/dotnet$major/nuget/v3/index.json"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi
