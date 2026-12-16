@@ -26,6 +26,7 @@ How it works
      after its commit, darc-pub-<owner>-<repo>-<commit>, and the commit is in sdk/<version>/.version. Every workload
      manifest package names its repository and commit too, and the NuGet.config of that commit lists the isolated feeds of
      the older packs the manifest still refers to; a feed is used when it has a pack that the others lack. Nothing depends on how the branches of the day are called.
+     A released final SDK (-Quality ga, or its exact version) needs nuget.org only, and gets nothing newer from elsewhere.
   3. Manifests: for every manifest id the SDK lists (KnownWorkloadManifests.txt) the newest package of the SDK's own
      version band (<id>.Manifest-<band>, or an earlier release band's: an 11.0.2xx SDK uses the 11.0.100 ones until it
      has its own) is placed in sdk-manifests/<band>/, what dotnet/maui's own build does. Builds of the band's own
@@ -134,6 +135,7 @@ $SdkHosts = @('https://builds.dotnet.microsoft.com/dotnet', 'https://ci.dot.net/
 $CiFeed = 'general-testing'   # where dotnet/maui's main branch publishes
 $HttpTimeout = 60
 $RetryDelay = 2
+$Released = $false
 
 function Write-Log([string]$Message) { Write-Host $Message }
 function Fail([string]$Message) { throw "error: $Message" }
@@ -337,6 +339,8 @@ function Get-Build([string]$Url) {
 # The folder of the build asked for with -Channel or -Version
 function Get-RequestedUrl {
   $url = if ($Version) { Get-VersionUrl $Version } else { (Get-ChannelUrl $Channel $Quality) -replace '/[^/]*$', '' }
+  # a released final build: its workloads are on nuget.org, what dotnet<major> has besides is unreleased
+  $script:Released = $url.StartsWith("$($SdkHosts[0])/") -and -not $url.Substring($SdkHosts[0].Length).Contains('-')
   if (-not $url) { Fail "no SDK archive behind $(if ($Version) { $Version } else { "https://aka.ms/dotnet/$Channel" }) (see -ListChannels)" }
   $url
 }
@@ -430,12 +434,14 @@ function Get-PlatformFeeds([string]$Repo, [string]$Id, [string]$Band, [string]$X
   }
 }
 
-# The feeds to search for manifests: dotnet<major> and nuget.org (a released preview or RC has its manifests there), the
-# isolated feeds of the SDK's own commit, then -PlatformFixes, -MauiBranch and -Feeds. Logs them.
+# The feeds to search for manifests: nuget.org, and unless the SDK is a released final build dotnet<major> and the isolated
+# feeds of the SDK's own commit, then -PlatformFixes, -MauiBranch and -Feeds. Logs them.
 function Get-FeedList([int]$Major, [string]$Band, [string]$Commit) {
   $feedList = [System.Collections.Generic.List[string]]::new()
   if (-not $NoDefaultFeeds) {
     Add-Feed $feedList $NugetOrg   # first: of a version several feeds have, the public copy is taken
+  }
+  if (-not $NoDefaultFeeds -and -not $script:Released) {
     $f = Get-FeedUrl "dotnet$Major"; if (Test-Feed $f) { Add-Feed $feedList $f }
     if ($Commit) { foreach ($f in Get-CommitFeeds 'dotnet/dotnet' $Commit) { Add-Feed $feedList $f } }
   }
@@ -525,7 +531,7 @@ function Find-Manifest([string]$Id, [string]$Band, $FeedList, [string]$Manifests
   foreach ($b in Get-BandsFor $Band) {
     $have = @(if ($ManifestsRoot) { Get-ChildItem (Join-Path $ManifestsRoot "$b/$Id") -Directory -ErrorAction SilentlyContinue | ForEach-Object Name })
     $best = Select-ManifestVersion "$Id.manifest-$b" $FeedList $have
-    if (($null -eq $best -or $best.Feed -eq '-') -and -not $NoDefaultFeeds -and $b -eq $Band) {
+    if (($null -eq $best -or $best.Feed -eq '-') -and -not $NoDefaultFeeds -and -not $script:Released -and $b -eq $Band) {
       $best = Select-ManifestVersion "$Id.manifest-$b" @(Get-FeedUrl $CiFeed) $have
     }
     if ($best) { return [pscustomobject]@{ Band = $b; Version = $best.Version; Feed = $best.Feed } }

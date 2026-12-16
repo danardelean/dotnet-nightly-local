@@ -319,7 +319,7 @@ function LocalRun([string]$WorkingDirectory, [hashtable]$Options) {
 `$Dnceng = '$W/dnceng'; `$NugetOrg = '$W/nuget.org/index.json'; `$NugetOrgFlat = '$W/nuget.org'; `$RawGithub = '$W/raw'; `$GithubApi = '$W/api'; `$SdkHosts = @('$W/released', '$W/daily'); `$RetryDelay = 0
 $assign
 function Get-InstalledXcode { '27.2' }
-try { Invoke-Main } catch { Write-Host `$_; exit 1 }
+try { if (`$ListWorkloads) { Show-Workloads } else { Invoke-Main } } catch { Write-Host `$_; exit 1 }
 "@
   $out = New-TemporaryFile
   $p = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-NonInteractive', '-File', $wrapper) -WorkingDirectory $WorkingDirectory -RedirectStandardOutput $out -PassThru -Wait -NoNewWindow
@@ -431,6 +431,16 @@ Check 'the older band''s maui is left alone' '11.0.0-rc.1.9' (Folders "$d/sdk-ma
 Manifest 'general-testing' "$sdk.maui" '12.0.100-alpha.1' '12.0.0-ci.main.2' 'maui'
 $r = LocalRun $p @{ SkipSdk = $true; Workloads = 'maui' }
 Check 'a newer CI build replaces the one in the folder' '12.0.0-ci.main.2' (Folders "$d/sdk-manifests/12.0.100-alpha.1/$sdk.maui")
+
+Write-Host '== a released SDK: nuget.org only'
+Put 'released/Sdk/11.0.101/productCommit-linux-x64.txt' "sdk_commit=`"$A`" sdk_version=`"11.0.101`""
+$r = LocalRun $srv @{ ListWorkloads = $true; Version = '11.0.101' }
+Check 'exit code' '0' $r.ExitCode
+Check 'one feed' '1 1' "$(CountMatching $r.Lines '^  http') $(CountMatching $r.Lines '^  http.*/nuget\.org/')"
+Check 'the released maui, not the newer CI one' '1' (CountMatching $r.Lines "$sdk\.maui: 11\.0\.0  \(nuget\.org\)")
+Put 'released/Sdk/11.0.100-rc.1.5/productCommit-linux-x64.txt' "sdk_commit=`"$A`" sdk_version=`"11.0.100-rc.1.5`""
+$r = LocalRun $srv @{ ListWorkloads = $true; Version = '11.0.100-rc.1.5' }
+Check 'a released prerelease: the nightly feeds too' $true ((CountMatching $r.Lines '^  http') -gt 1)
 
 Write-Host '== -PlatformFixes: the newest builds of the release branches, for the Xcode there is'
 function Sha([string]$Digit) { $Digit * 40 }
