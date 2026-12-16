@@ -21,16 +21,22 @@ How it works
      redirects to the build's own URL, which carries the version; the archive and its .sha512 are downloaded and the
      archive is extracted with tar into DIR. Microsoft's dotnet-install scripts are not used: the .ps1 one is
      Windows-only and the .sh one is Unix-only.
-  2. Manifests: a daily SDK bundles stale baseline workload manifests (preview-era iOS / MAUI, in an older band folder
-     that it falls back to). For every manifest id the SDK lists (KnownWorkloadManifests.txt) the newest package of the
-     SDK's own version band (<id>.Manifest-<band>) is downloaded from the feeds and placed in sdk-manifests/<band>/,
-     what dotnet/maui's own build does. Builds of the band's own prerelease lane (its rc.N or preview.N label) win
-     over other lanes that publish into the band.
-  3. Compat manifests: the *-net<previous> workloads (pulled in by maui, ios, android, wasm-tools for apps on the
+  2. Feeds: the dotnet<major> feed and nuget.org, plus the isolated feeds found from the builds' own provenance. A build
+     with a final version number (an SDK 11.0.102 before its release day) is not on dotnet<major>: it goes to a feed named
+     after its commit, darc-pub-<owner>-<repo>-<commit>, and the commit is in sdk/<version>/.version. Every workload
+     manifest package names its repository and commit too, and the NuGet.config of that commit lists the isolated feeds of
+     the older packs the manifest still refers to; a feed is used when it has a pack that the others lack. Nothing depends on how the branches of the day are called.
+  3. Manifests: for every manifest id the SDK lists (KnownWorkloadManifests.txt) the newest package of the SDK's own
+     version band (<id>.Manifest-<band>, or an earlier release band's: an 11.0.2xx SDK uses the 11.0.100 ones until it
+     has its own) is placed in sdk-manifests/<band>/, what dotnet/maui's own build does. Builds of the band's own
+     prerelease lane (its rc.N or preview.N label) win over other lanes that publish into the band, a manifest the SDK
+     brought is never replaced by an older one, and those of the SDK's own build (the runtime ones) stay as they are.
+     A workload that only exists as a CI build (maui for an alpha) is taken from the CI feed.
+  4. Compat manifests: the *-net<previous> workloads (pulled in by maui, ios, android, wasm-tools for apps on the
      previous .NET) reference the previous runtime the SDK was built with, often a servicing release that reaches
      nuget.org only on Patch Tuesday. They are pointed at the newest public one instead; they are not used to build
      for the new .NET anyway.
-  4. Packs: `dotnet workload install` with --skip-manifest-update (exactly the manifests placed above) from the same
+  5. Packs: `dotnet workload install` with --skip-manifest-update (exactly the manifests placed above) from the same
      feeds plus nuget.org. `dotnet workload clean` drops packs of replaced manifests.
 
 .PARAMETER Dir
@@ -46,16 +52,13 @@ An exact SDK version instead of the newest build of the channel.
 Workloads to install, comma-separated: maui, ios, android, maui-android, maui-windows, wasm-tools, aspire ...
 (default: none, the SDK and the refreshed manifests only).
 .PARAMETER MauiBranch
-dotnet/maui branch whose NuGet.config lists the feeds its build uses: release branches of dotnet/macios and
-dotnet/android publish to isolated darc-pub-* feeds, and that file names them. "auto" (default) derives it from the SDK
-band: release/<major>.0.1xx-<label> for a preview or rc band, net<major>.0 for a release band, main for an alpha, plus
-the previous major's release branches for an alpha (their isolated feeds hold the compat packs the alpha's iOS and
-Android workloads still need);
-"none" to skip.
+Also search the feeds that the NuGet.config of this dotnet/maui branch lists (default: none; the feeds normally follow
+from the builds themselves, see "How it works").
 .PARAMETER Feeds
 Extra NuGet v3 feeds to search for manifests and packs, comma-separated.
 .PARAMETER NoDefaultFeeds
-Do not search the default feeds: the dotnet<major> feed on dnceng and nuget.org.
+Search only -Feeds and -MauiBranch: not the dotnet<major> feed, nuget.org, the isolated feeds of the builds' own commits,
+nor the CI feed.
 .PARAMETER CompatRuntime
 Runtime version for the previous major's compat manifests. By default they are patched only when the runtime they
 reference is not on nuget.org yet, to the newest one that is; an explicit version is always applied.
@@ -89,7 +92,7 @@ param(
   [ValidateSet('daily', 'preview', 'ga')][string]$Quality = 'daily',
   [string]$Version = '',
   [string]$Workloads = '',
-  [string]$MauiBranch = 'auto',
+  [string]$MauiBranch = 'none',
   [string]$Feeds = '',
   [switch]$NoDefaultFeeds,
   [string]$CompatRuntime = '',
@@ -109,59 +112,70 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $NugetOrg = 'https://api.nuget.org/v3/index.json'
+$NugetOrgFlat = 'https://api.nuget.org/v3-flatcontainer'
 $Dnceng = 'https://pkgs.dev.azure.com/dnceng/public/_packaging'
 $BuildsTableUrl = 'https://raw.githubusercontent.com/dotnet/dotnet/main/docs/builds-table.md'
 $AkamsChannelsUrl = 'https://raw.githubusercontent.com/dotnet/arcade/main/src/Microsoft.DotNet.Build.Tasks.Feed/src/model/PublishingConstants.cs'
+$FeedsApi = 'https://feeds.dev.azure.com/dnceng/public/_apis/packaging/feeds'
+$RawGithub = 'https://raw.githubusercontent.com'
+$SdkHosts = @('https://builds.dotnet.microsoft.com/dotnet', 'https://ci.dot.net/public')
+$CiFeed = 'general-testing'   # where dotnet/maui's main branch publishes
 $HttpTimeout = 60
+$RetryDelay = 2
 
 function Write-Log([string]$Message) { Write-Host $Message }
 function Fail([string]$Message) { throw "error: $Message" }
 
+# HTTP. The response of a GET, or $null when nothing answered; timeouts, 429 and 5xx are tried again.
+function Invoke-Http([string]$Url) {
+  $r = $null
+  foreach ($try in 1..4) {
+    try { $r = Invoke-WebRequest -Uri $Url -TimeoutSec $HttpTimeout -SkipHttpErrorCheck } catch { $r = $null }
+    if ($null -ne $r -and $r.StatusCode -ne 429 -and $r.StatusCode -lt 500) { break }
+    if ($try -lt 4) { Start-Sleep -Seconds ($try * $RetryDelay) }
+  }
+  $r
+}
+# The body of URL, '' for a 404. Any other answer ends the run: a feed that is down must not pass for a feed that does not
+# have the package. (Raw text: Invoke-RestMethod would parse XML such as NuGet.config into an object.)
+function Get-Text([string]$Url) {
+  $r = Invoke-Http $Url
+  $code = if ($null -eq $r) { 0 } else { [int]$r.StatusCode }
+  if ($code -eq 404) { return '' }
+  if ($code -ne 200) { Fail "no usable answer from $Url (HTTP $code): nothing was decided on it, run the script again" }
+  if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { [string]$r.Content }
+}
+
 # Version band of an SDK version: the patch number rounded down to the hundred and the preview/rc/alpha label kept,
-# the build number and an rtm/servicing label dropped (X.Y.Zpp-<label>.N.<build> -> X.Y.Z00-<label>.N)
+# the build number and an rtm/servicing label dropped (X.Y.Zpp-<label>.N.<build> -> X.Y.Z00-<label>.N). A label directly
+# followed by the build number (X.Y.200-preview.<build>, the dailies of a later release band) names no lane: dropped too.
 function Get-Band([string]$SdkVersion) {
-  $SdkVersion -replace '^(\d+\.\d+\.\d)\d\d(-(preview|rc|alpha)\.\d+)?.*$', '${1}00${2}'
+  $SdkVersion -replace '^(\d+\.\d+\.\d)\d\d(-(preview|rc|alpha)\.\d{1,2}(?!\d))?.*$', '${1}00${2}'
+}
+# The bands whose manifests an SDK of BAND can use, best first: its own, then the earlier release bands of the same X.Y
+function Get-BandsFor([string]$Band) {
+  $x, $y, $patch = ($Band -split '-')[0] -split '\.'
+  $Band
+  for ($n = [int]$patch / 100 - 1; $n -ge 1; $n--) { "$x.$y.${n}00" }
 }
 # Prerelease label of a band (rc.N, preview.N, alpha.N), empty for a release band
 function Get-Label([string]$Band) { if ($Band.Contains('-')) { $Band.Substring($Band.IndexOf('-') + 1) } else { '' } }
+# The regular expression a version of that lane matches: the label itself, and for a preview the short form of the Apple
+# manifests too (...-net11-p7); empty for a release band
+function Get-LanePattern([string]$Label) {
+  if (-not $Label) { return '' }
+  $name, $n = $Label -split '\.', 2
+  if ($name -eq 'preview') { "(preview\.$n|-p$n)(\D|`$)" } else { "$name\.$n(\D|`$)" }
+}
 function Get-Major([string]$SdkVersion) { [int](($SdkVersion -split '\.')[0]) }
-# The dotnet/maui branch that builds against a band: release/<major>.0.1xx-<label without the dot> for a preview or
-# rc band, net<major>.0 for a release band, main for an alpha band
-function Get-MauiBranchFor([string]$Band) {
-  $major = Get-Major $Band; $label = Get-Label $Band
-  if (-not $label) { return "net$major.0" }
-  if ($label -like 'alpha.*') { return 'main' }
-  "release/$major.0.1xx-$($label -replace '\.', '')"
-}
-# The dotnet/maui branches whose NuGet.config to read for a band: the band's own branch and, for an alpha band, the
-# previous major's release branches too (net<prev>.0 and the newest release/<prev>.0.1xx-*). main has not branched for
-# the new major yet, and the alpha's iOS and Android workloads carry compat packs of the previous major's unreleased
-# servicing builds, which sit on the isolated feeds only those branches name.
-function Get-MauiBranchesFor([string]$Band) {
-  $primary = Get-MauiBranchFor $Band; $out = @($primary)
-  if ($primary -ne 'main' -or -not (Get-Command git -ErrorAction SilentlyContinue)) { return $out }
-  $prev = (Get-Major $Band) - 1
-  $heads = @(& git ls-remote --heads https://github.com/dotnet/maui "refs/heads/net$prev.0" "refs/heads/release/$prev.0.1xx-*" 2>$null |
-    ForEach-Object { ($_ -split 'refs/heads/')[1] })
-  if ($heads -contains "net$prev.0") { $out += "net$prev.0" }
-  # the newest release branch by its label's SemVer precedence (rc2 above preview7)
-  $releases = @($heads | ForEach-Object {
-    if ($_ -match '^release/\d+\.0\.1xx-([a-z]+)(\d+)$') { [pscustomobject]@{ Version = "$prev.0.100-$($Matches[1]).$($Matches[2])"; Branch = $_ } } })
-  $best = Select-Highest $releases
-  if ($best) { $out += $best.Branch }
-  $out
-}
 
 # NuGet v3 flat container: <feed>/flat2/<id>/index.json lists the versions, <feed>/flat2/<id>/<v>/<id>.<v>.nupkg is the package.
 function Get-FlatUrl([string]$Feed) {
-  if ($Feed -eq $NugetOrg) { 'https://api.nuget.org/v3-flatcontainer' } else { ($Feed -replace '/index\.json$', '') + '/flat2' }
+  if ($Feed -eq $NugetOrg) { $NugetOrgFlat } else { ($Feed -replace '/index\.json$', '') + '/flat2' }
 }
 function Get-PackageVersions([string]$Feed, [string]$PackageId) {
-  try { @((Invoke-RestMethod -Uri "$(Get-FlatUrl $Feed)/$PackageId/index.json" -TimeoutSec $HttpTimeout).versions) } catch { @() }
-}
-# Raw text of a URL (Invoke-RestMethod would parse XML such as NuGet.config into an object)
-function Get-Text([string]$Url) {
-  try { [string](Invoke-WebRequest -Uri $Url -TimeoutSec $HttpTimeout).Content } catch { '' }
+  $text = Get-Text "$(Get-FlatUrl $Feed)/$PackageId/index.json"
+  if ($text) { @(($text | ConvertFrom-Json).versions) }
 }
 
 # Semantic Versioning precedence: numeric core, a release above its prereleases, prerelease fields compared one by
@@ -253,10 +267,37 @@ function Resolve-Url([string]$Url) {
 # A channel's current SDK version is read from the redirect of its archive link, which carries the version
 # (.../Sdk/<version>/dotnet-sdk-<version>-<rid>.tar.gz). An unknown aka.ms path does not 404 but lands on a Microsoft
 # search page, hence the pattern check.
-function Get-ChannelVersion([string]$ChannelName, [string]$QualityName = 'daily') {
+function Get-ChannelUrl([string]$ChannelName, [string]$QualityName = 'daily', [string]$File = 'linux-x64.tar.gz') {
   $q = if ($QualityName -eq 'ga') { '' } else { "/$QualityName" }
-  $url = Resolve-Url "https://aka.ms/dotnet/$ChannelName$q/dotnet-sdk-linux-x64.tar.gz"
-  if ($url -match '/dotnet-sdk-(.+)-linux-x64\.tar\.gz$') { $Matches[1] } else { '?' }
+  $url = Resolve-Url "https://aka.ms/dotnet/$ChannelName$q/dotnet-sdk-$File"
+  if ($url -match ('/dotnet-sdk-.+-' + [regex]::Escape($File) + '$')) { $url } else { '' }
+}
+# The SDK version behind an archive URL; a build with a final version number carries only that in the file name, and its
+# own build number in the folder: "11.0.102 (build 11.0.102-servicing.<build>)"
+function Get-UrlVersion([string]$Url) {
+  $null = $Url -match '/([^/]+)/dotnet-sdk-(.+)-linux-x64\.tar\.gz$'
+  if ($Matches[1] -eq $Matches[2]) { $Matches[2] } else { "$($Matches[2]) (build $($Matches[1]))" }
+}
+function Get-ChannelVersion([string]$ChannelName, [string]$QualityName = 'daily') {
+  $url = Get-ChannelUrl $ChannelName $QualityName
+  if ($url) { Get-UrlVersion $url } else { '?' }
+}
+# The folder of an exact build: released ones are on builds.dotnet.microsoft.com, dailies on ci.dot.net
+function Get-VersionUrl([string]$ExactVersion) {
+  foreach ($base in $SdkHosts) { if (Get-Text "$base/Sdk/$ExactVersion/productCommit-linux-x64.txt") { return "$base/Sdk/$ExactVersion" } }
+  ''
+}
+# The build in a folder of those hosts ({ Version; Commit } of the SDK, in dotnet/dotnet) or $null
+function Get-Build([string]$Url) {
+  if ((Get-Text "$Url/productCommit-linux-x64.txt") -match 'sdk_commit="([0-9a-f]+)"\s+sdk_version="([^"]+)"') {
+    [pscustomobject]@{ Version = $Matches[2]; Commit = $Matches[1] }
+  }
+}
+# The folder of the build asked for with -Channel or -Version
+function Get-RequestedUrl {
+  $url = if ($Version) { Get-VersionUrl $Version } else { (Get-ChannelUrl $Channel $Quality) -replace '/[^/]*$', '' }
+  if (-not $url) { Fail "no SDK archive behind $(if ($Version) { $Version } else { "https://aka.ms/dotnet/$Channel" }) (see -ListChannels)" }
+  $url
 }
 function Get-TableChannels {
   @([regex]::Matches((Get-Text $BuildsTableUrl), 'aka\.ms/dotnet/([^/)" ]*)/daily') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
@@ -281,45 +322,136 @@ function Show-Channels {
 
 # ---- feeds and manifests ------------------------------------------------------------------------------------------------
 # Short name of a feed for the log: the dnceng feed name, or nuget.org
-function Get-FeedName([string]$Feed) { if ($Feed -eq $NugetOrg) { 'nuget.org' } else { $Feed -replace '.*/_packaging/([^/]*)/.*', '$1' } }
+function Get-FeedName([string]$Feed) {
+  if ($Feed -eq $NugetOrg) { 'nuget.org' } elseif ($Feed.StartsWith("$Dnceng/")) { $Feed.Substring($Dnceng.Length + 1).Split('/')[0] } else { $Feed }
+}
 
-# The feeds for a band: the dotnet<major> feed and nuget.org (a released preview or RC has its manifests there), then
-# the feeds of dotnet/maui's branches (dotnet<major>-transport and the isolated darc-pub-* ones). Logs them.
-function Get-FeedList([int]$Major, [string]$Band) {
-  $feedList = [System.Collections.Generic.List[string]]::new()
-  $add = { param($Feed) if ($Feed -and -not $feedList.Contains($Feed)) { $feedList.Add($Feed) } }
-  if (-not $NoDefaultFeeds) { & $add "$Dnceng/dotnet$Major/nuget/v3/index.json"; & $add $NugetOrg }
-  $branches = if ($MauiBranch -eq 'auto') { @(Get-MauiBranchesFor $Band) } else { @($MauiBranch) }
-  if ($branches[0] -ne 'none') {
-    $pattern = "dotnet$Major[^/]*|darc-pub-[^/]*"
-    foreach ($branch in $branches) {
-      $config = Get-Text "https://raw.githubusercontent.com/dotnet/maui/$branch/NuGet.config"
-      foreach ($m in [regex]::Matches([string]$config, 'value="(https://pkgs\.dev\.azure\.com/dnceng/public/_packaging/[^"]*)"')) {
-        $f = $m.Groups[1].Value
-        if ($f -match "/($pattern)/nuget/v3/index\.json$") { & $add $f }
-      }
-      $pattern = 'darc-pub-[^/]*'   # a previous-major branch contributes its isolated feeds only
-    }
+function Get-FeedUrl([string]$Name) { "$Dnceng/$Name/nuget/v3/index.json" }
+# `dotnet workload install` stops at a source that does not exist, so the feeds found by name are checked first
+function Test-Feed([string]$Feed) { [bool](Get-Text $Feed) }
+
+# The isolated feeds of a commit of REPO that exist: darc-pub-<owner>-<repo>-<first 8 digits>, then -1, -2 ... when the
+# commit was published again
+function Get-CommitFeeds([string]$Repo, [string]$Commit) {
+  $name = "darc-pub-$($Repo -replace '/', '-')-$($Commit.Substring(0, 8))"
+  $url = Get-FeedUrl $name
+  for ($n = 1; Test-Feed $url; $n++) { $url; $url = Get-FeedUrl "$name-$n" }
+}
+# The dnceng feeds matching PATTERN that the NuGet.config of REPO at REF lists and that still exist
+function Get-ConfigFeeds([string]$Repo, [string]$Ref, [string]$Pattern) {
+  foreach ($m in [regex]::Matches((Get-Text "$RawGithub/$Repo/$Ref/NuGet.config"), 'value="[^"]*/_packaging/([^"/]*)/nuget/v3/index\.json"')) {
+    $name = $m.Groups[1].Value
+    if ($name -match "^($Pattern)`$" -and (Test-Feed (Get-FeedUrl $name))) { Get-FeedUrl $name }
   }
-  foreach ($f in ($Feeds -split ',')) { & $add $f.Trim() }
+}
+# The repository and commit a package was built from ({ Repo; Commit }), from its .nuspec, or $null when not stated
+function Get-PackageSource([string]$Feed, [string]$PackageId, [string]$PackageVersion) {
+  $element = [regex]::Match((Get-Text "$(Get-FlatUrl $Feed)/$PackageId/$PackageVersion/$PackageId.nuspec"), '<repository\s[^>]*>').Value
+  $repo = [regex]::Match($element, 'url="https://github\.com/([^"]*?)(\.git)?"').Groups[1].Value
+  $sha = [regex]::Match($element, 'commit="([0-9a-f]+)"').Groups[1].Value
+  if ($repo -and $sha) { [pscustomobject]@{ Repo = $repo; Commit = $sha } }
+}
+function Add-Feed($FeedList, [string]$Feed) { if ($Feed -and -not $FeedList.Contains($Feed)) { $FeedList.Add($Feed) } }
+
+# The feeds to search for manifests: dotnet<major> and nuget.org (a released preview or RC has its manifests there), the
+# isolated feeds of the SDK's own commit, then -MauiBranch and -Feeds. Logs them.
+function Get-FeedList([int]$Major, [string]$Commit) {
+  $feedList = [System.Collections.Generic.List[string]]::new()
+  if (-not $NoDefaultFeeds) {
+    Add-Feed $feedList $NugetOrg   # first: of a version several feeds have, the public copy is taken
+    $f = Get-FeedUrl "dotnet$Major"; if (Test-Feed $f) { Add-Feed $feedList $f }
+    if ($Commit) { foreach ($f in Get-CommitFeeds 'dotnet/dotnet' $Commit) { Add-Feed $feedList $f } }
+  }
+  if ($MauiBranch -notin 'none', 'auto', '') {
+    $found = @(Get-ConfigFeeds 'dotnet/maui' $MauiBranch "dotnet$Major|dotnet$Major-transport|darc-pub-.*")
+    if ($found.Count -eq 0) { Fail "no feeds in the NuGet.config of dotnet/maui's $MauiBranch (see -MauiBranch)" }
+    foreach ($f in $found) { Add-Feed $feedList $f }
+  }
+  foreach ($f in ($Feeds -split ',')) { Add-Feed $feedList $f.Trim() }
   if ($feedList.Count -eq 0) { Fail 'no feeds to search (see -Feeds)' }
   Write-Log 'Feeds:'
-  if ($branches[0] -ne 'none') { Write-Log "  (from dotnet/maui NuGet.config: $($branches -join ' '))" }
   foreach ($f in $feedList) { Write-Log "  $f" }
   return ,$feedList
 }
 
-# The newest build of manifest package PKG across the feeds ({ Version; Feed } or $null). Builds of the band's own
-# prerelease lane come first: other lanes publish into the band too, and a preview build from main can outrank the
-# band's rc build by version alone.
-function Select-ManifestVersion([string]$Pkg, $FeedList, [string]$Label) {
+# The packages behind the packs of a WorkloadManifest.json ({ Id; Version }, lowercase); of a pack with one package per
+# host, the first
+function Get-ManifestPacks([string]$Path) {
+  $d = Get-Content -Raw $Path | ConvertFrom-Json
+  if (-not $d.PSObject.Properties['packs']) { return }
+  foreach ($p in $d.packs.PSObject.Properties) {
+    $id = $p.Name
+    if ($p.Value.PSObject.Properties['alias-to']) { $id = @($p.Value.'alias-to'.PSObject.Properties | Sort-Object Name)[0].Value }
+    [pscustomobject]@{ Id = $id.ToLowerInvariant(); Version = [string]$p.Value.version }
+  }
+}
+# Add to FEEDLIST what the packs of manifest package PKG VERSION, found on FEED and placed in FOLDER, need: FEED itself,
+# and for the packs on none of the feeds so far those of the isolated feeds that have them, among the feeds of the commit
+# the manifest was built from and the ones the NuGet.config of that commit lists. A manifest on nuget.org is a released one:
+# so are its packs.
+function Add-ManifestFeeds($FeedList, [string]$Feed, [string]$Pkg, [string]$PackageVersion, [string]$Folder) {
+  if ($Feed -eq $NugetOrg) { return }
+  $before = $FeedList.Count
+  Add-Feed $FeedList $Feed
+  $missing = @()
+  if (-not $NoDefaultFeeds) {
+    $near = @($Feed) + @($FeedList | Where-Object { $_ -ne $Feed })
+    foreach ($pack in Get-ManifestPacks (Join-Path $Folder 'WorkloadManifest.json')) {
+      $on = $false
+      foreach ($f in $near) { if (@(Get-PackageVersions $f $pack.Id) -contains $pack.Version) { $on = $true; break } }
+      if (-not $on) { $missing += $pack }
+    }
+    $source = if ($missing.Count -gt 0) { Get-PackageSource $Feed $Pkg $PackageVersion }
+    if ($source) {
+      foreach ($f in @(Get-CommitFeeds $source.Repo $source.Commit) + @(Get-ConfigFeeds $source.Repo $source.Commit 'darc-pub-.*')) {
+        $still = @($missing | Where-Object { @(Get-PackageVersions $f $_.Id) -notcontains $_.Version })
+        if ($still.Count -lt $missing.Count) { Add-Feed $FeedList $f }
+        $missing = $still
+        if ($missing.Count -eq 0) { break }
+      }
+    }
+  }
+  for ($i = $before; $i -lt $FeedList.Count; $i++) { Write-Log "      + $(Get-FeedName $FeedList[$i])" }
+  foreach ($pack in $missing) { Write-Log "      ! $($pack.Id) $($pack.Version) is on none of the feeds: a workload that needs it will not install" }
+}
+
+# The newest build of manifest package PKG ({ Version; Feed } or $null), across FEEDLIST and the versions already in the
+# folder, HAVE (with '-' for their feed, unless one of the feeds has them too). Builds of the band's own prerelease lane
+# come first: other lanes publish into the band too, and a preview build from main can outrank the band's rc build by
+# version alone.
+function Select-ManifestVersion([string]$Pkg, $FeedList, [string[]]$Have = @()) {
   $candidates = @()
   foreach ($f in $FeedList) { foreach ($v in Get-PackageVersions $f $Pkg) { $candidates += [pscustomobject]@{ Version = [string]$v; Feed = $f } } }
-  if ($Label) {
-    $lane = @($candidates | Where-Object { $_.Version.Contains($Label) })
-    if ($lane.Count -gt 0) { $candidates = $lane }
+  foreach ($v in $Have) { if (@($candidates | Where-Object { $_.Version -eq $v }).Count -eq 0) { $candidates += [pscustomobject]@{ Version = $v; Feed = '-' } } }
+  $lane = Get-LanePattern (Get-Label ($Pkg -replace '^.*\.manifest-', ''))
+  if ($lane) {
+    $ofLane = @($candidates | Where-Object { $_.Version -match $lane })
+    if ($ofLane.Count -gt 0) { $candidates = $ofLane }
   }
   Select-Highest $candidates
+}
+
+# The manifest of ID for an SDK of BAND ({ Band; Version; Feed } or $null): the first of the SDK's bands that has one, on
+# the feeds or already under MANIFESTSROOT (an sdk-manifests folder, '' for none). When no feed has one for the SDK's own
+# band, the CI feed is searched too.
+function Find-Manifest([string]$Id, [string]$Band, $FeedList, [string]$ManifestsRoot) {
+  foreach ($b in Get-BandsFor $Band) {
+    $have = @(if ($ManifestsRoot) { Get-ChildItem (Join-Path $ManifestsRoot "$b/$Id") -Directory -ErrorAction SilentlyContinue | ForEach-Object Name })
+    $best = Select-ManifestVersion "$Id.manifest-$b" $FeedList $have
+    if (($null -eq $best -or $best.Feed -eq '-') -and -not $NoDefaultFeeds -and $b -eq $Band) {
+      $best = Select-ManifestVersion "$Id.manifest-$b" @(Get-FeedUrl $CiFeed) $have
+    }
+    if ($best) { return [pscustomobject]@{ Band = $b; Version = $best.Version; Feed = $best.Feed } }
+  }
+}
+
+# Download manifest package PKG VERSION from FEED; returns its data folder, under WORK
+function Get-ManifestPackage([string]$Feed, [string]$Pkg, [string]$PackageVersion, [string]$Work) {
+  $zip = Join-Path $Work 'manifest.zip'; $extract = Join-Path $Work 'manifest'
+  if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
+  Invoke-WebRequest -Uri "$(Get-FlatUrl $Feed)/$Pkg/$PackageVersion/$Pkg.$PackageVersion.nupkg" -OutFile $zip -TimeoutSec $HttpTimeout -MaximumRetryCount 4 -RetryIntervalSec 2
+  Expand-Archive -Path $zip -DestinationPath $extract
+  Join-Path $extract 'data'
 }
 
 # The manifest ids to look for on the feeds, lowercase: every *.Manifest-<band> package the dnceng feeds list through
@@ -330,11 +462,8 @@ function Find-ManifestIds($FeedList, [string]$Band, [int]$Major) {
   $names = @()
   foreach ($f in $FeedList) {
     if (-not $f.StartsWith($Dnceng)) { continue }
-    try {
-      $name = Get-FeedName $f
-      $r = Invoke-RestMethod -Uri "https://feeds.dev.azure.com/dnceng/public/_apis/packaging/feeds/$name/packages?packageNameQuery=manifest-$Band&api-version=7.1&`$top=500" -TimeoutSec $HttpTimeout
-      $names += @($r.value | ForEach-Object name)
-    } catch { }
+    $text = Get-Text "$FeedsApi/$(Get-FeedName $f)/packages?packageNameQuery=manifest-$Band&api-version=7.1&`$top=500"
+    if ($text) { $names += @(($text | ConvertFrom-Json).value | ForEach-Object name) }
   }
   $suffix = ".manifest-$Band"
   $ids = @($names | ForEach-Object { $_.ToLowerInvariant() } | Where-Object { $_.EndsWith($suffix) -and -not $_.Contains('.msi.') } |
@@ -355,35 +484,27 @@ function Get-ManifestWorkloads([string]$Path) {
 }
 
 # -ListWorkloads: the manifests of a channel's band on the feeds and the workload ids each defines, without downloading
-# the SDK. The SDK version comes from the channel's archive link (or -Version), the band from it, the feeds as for an
-# install.
+# the SDK. The build (version and commit) comes from the channel's archive link (or -Version), the band from the version,
+# the feeds as for an install.
 function Show-Workloads {
   if (-not $Channel -and -not $Version) { Fail 'choose a channel with -Channel (or an exact SDK with -Version) to list its workloads' }
-  $sdkVersion = $Version
-  if (-not $sdkVersion) {
-    $sdkVersion = Get-ChannelVersion $Channel $Quality
-    if ($sdkVersion -eq '?') { Fail "no SDK archive behind https://aka.ms/dotnet/$Channel (see -ListChannels)" }
-  }
-  $band = Get-Band $sdkVersion; $label = Get-Label $band; $major = Get-Major $sdkVersion
-  Write-Log "SDK $sdkVersion (band $band)$(if ($Channel) { ", channel $Channel" })"
-  $feedList = Get-FeedList $major $band
+  $url = Get-RequestedUrl
+  $build = Get-Build $url
+  if (-not $build) { Fail "no build information in $url" }
+  $band = Get-Band $build.Version; $major = Get-Major $build.Version
+  Write-Log "SDK $($build.Version) (band $band)$(if ($Channel) { ", channel $Channel" })"
+  $feedList = Get-FeedList $major $build.Commit
   Write-Log "Manifests ($band) and the workloads each defines:"
-  $ids = @(Find-ManifestIds $feedList $band $major)
-  if ($ids.Count -eq 0) { Fail "no *.manifest-$band package on any of the feeds" }
   $work = Join-Path ([IO.Path]::GetTempPath()) ("dotnet-nightly-" + [Guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Force -Path $work | Out-Null
   $found = @()
   try {
-    foreach ($id in $ids) {
-      $pkg = "$id.manifest-$band"
-      $best = Select-ManifestVersion $pkg $feedList $label
+    foreach ($id in Find-ManifestIds $feedList $band $major) {
+      $best = Find-Manifest $id $band $feedList ''
       if ($null -eq $best) { continue }
-      $zip = Join-Path $work "$pkg.zip"
-      Invoke-WebRequest -Uri "$(Get-FlatUrl $best.Feed)/$pkg/$($best.Version)/$pkg.$($best.Version).nupkg" -OutFile $zip -TimeoutSec $HttpTimeout
-      $extract = Join-Path $work $pkg
-      Expand-Archive -Path $zip -DestinationPath $extract -Force
-      Write-Log "  ${id}: $($best.Version)  ($(Get-FeedName $best.Feed))"
-      $manifest = Join-Path (Join-Path $extract 'data') 'WorkloadManifest.json'
+      $data = Get-ManifestPackage $best.Feed "$id.manifest-$($best.Band)" $best.Version $work
+      Write-Log "  ${id}: $($best.Version)  ($(Get-FeedName $best.Feed))$(if ($best.Band -ne $band) { ", band $($best.Band)" })"
+      $manifest = Join-Path $data 'WorkloadManifest.json'
       $workloads = @(if (Test-Path $manifest) { Get-ManifestWorkloads $manifest })
       Write-Log "      $(if ($workloads.Count -gt 0) { $workloads -join ' ' } else { '(abstract workloads only: extended by others)' })"
       $found += $id
@@ -391,6 +512,7 @@ function Show-Workloads {
   } finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
   }
+  if ($found.Count -eq 0) { Fail "no *.manifest-$band package on any of the feeds" }
   # the ids an SDK with the mobile workloads knows, so that a lane that lacks one says so
   $missing = @(@('microsoft.net.sdk.android', 'microsoft.net.sdk.ios', 'microsoft.net.sdk.maccatalyst', 'microsoft.net.sdk.macos', 'microsoft.net.sdk.tvos', 'microsoft.net.sdk.maui') | Where-Object { $found -notcontains $_ })
   if ($missing.Count -gt 0) { Write-Log "Not on any of the feeds for this band: $($missing -join ' ')" }
@@ -410,29 +532,38 @@ function Get-DotnetExe([string]$InstallDir) {
   }
   Join-Path $InstallDir 'dotnet'
 }
-function Install-Sdk([string]$InstallDir, [string]$ChannelName, [string]$QualityName, [string]$ExactVersion, [string]$Work) {
-  $rid = Get-Rid; $ext = if ($IsWindows) { 'zip' } else { 'tar.gz' }
-  if ($ExactVersion) {
-    # released builds live on builds.dotnet.microsoft.com, dailies on ci.dot.net/public
-    $url = ''
-    foreach ($base in 'https://builds.dotnet.microsoft.com/dotnet', 'https://ci.dot.net/public') {
-      $candidate = "$base/Sdk/$ExactVersion/dotnet-sdk-$ExactVersion-$rid.$ext"
-      try {
-        $r = Invoke-WebRequest -Uri $candidate -Method Head -TimeoutSec $HttpTimeout -SkipHttpErrorCheck
-        if ($r.StatusCode -eq 200) { $url = $candidate; break }
-      } catch { }
-    }
-    if (-not $url) { Fail "SDK $ExactVersion for $rid was not found on builds.dotnet.microsoft.com or ci.dot.net" }
-  } else {
-    $q = if ($QualityName -eq 'ga') { '' } else { "/$QualityName" }
-    $url = Resolve-Url "https://aka.ms/dotnet/$ChannelName$q/dotnet-sdk-$rid.$ext"
+# The commit of dotnet/dotnet an installed SDK was built from: the first line of its .version file
+function Get-InstalledCommit([string]$InstallDir, [string]$SdkVersion) {
+  $p = Join-Path $InstallDir "sdk/$SdkVersion/.version"
+  if (Test-Path $p) { "$(Get-Content $p -TotalCount 1)".Trim() } else { '' }
+}
+# Remove SDK VERSION and its runtime from DIR, with the packs and manifests of those versions: until its release day a
+# servicing SDK is rebuilt under the same final number, and the workload installer does not replace what already has the
+# version it looks for
+function Remove-Build([string]$InstallDir, [string]$SdkVersion) {
+  $names = @($SdkVersion)
+  $props = Join-Path $InstallDir "sdk/$SdkVersion/Microsoft.NETCoreSdk.BundledVersions.props"
+  if ((Test-Path $props) -and (Get-Content -Raw $props) -match '<BundledNETCoreAppPackageVersion>(.*?)<') { $names += $Matches[1] }
+  foreach ($d in @(Get-ChildItem $InstallDir -Recurse -Directory -Force | Where-Object { $names -contains $_.Name })) {
+    if (Test-Path $d.FullName) { Remove-Item -Recurse -Force $d.FullName }
   }
-  if ($url -notmatch ('/dotnet-sdk-(.+)-' + [regex]::Escape("$rid.$ext") + '$')) { Fail "no SDK archive behind https://aka.ms/dotnet/$ChannelName (see -ListChannels)" }
-  $sdkVersion = $Matches[1]
-  if (Test-Path (Join-Path (Join-Path $InstallDir 'sdk') $sdkVersion)) { Write-Log "SDK $sdkVersion is already installed."; return }
+}
+function Install-Sdk([string]$InstallDir, [string]$Work) {
+  $rid = Get-Rid; $ext = if ($IsWindows) { 'zip' } else { 'tar.gz' }
+  $base = Get-RequestedUrl
+  $build = Get-Build $base
+  if (-not $build) { Fail "no build information in $base" }
+  $sdkVersion = $build.Version
+  $installed = Get-InstalledCommit $InstallDir $sdkVersion
+  if ($installed -eq $build.Commit -or ($installed -eq '' -and (Test-Path (Join-Path $InstallDir "sdk/$sdkVersion")))) { Write-Log "SDK $sdkVersion is already installed."; return }
+  if ($installed) {
+    Write-Log "SDK $sdkVersion in $InstallDir is the build of commit $($installed.Substring(0, [Math]::Min(8, $installed.Length))), today's is $($build.Commit.Substring(0, 8)): replacing it"
+    Remove-Build $InstallDir $sdkVersion
+  }
+  $url = "$base/dotnet-sdk-$sdkVersion-$rid.$ext"
   Write-Log "Downloading SDK $sdkVersion ($rid) from $url"
   $archive = Join-Path $Work "dotnet-sdk.$ext"
-  Invoke-WebRequest -Uri $url -OutFile $archive -TimeoutSec 1800
+  Invoke-WebRequest -Uri $url -OutFile $archive -TimeoutSec 1800 -MaximumRetryCount 4 -RetryIntervalSec 2
   $expected = (Get-Text "$url.sha512") -split '\s+' | Select-Object -First 1
   if ($expected) {
     $actual = (Get-FileHash -Path $archive -Algorithm SHA512).Hash
@@ -474,29 +605,28 @@ function Invoke-Main {
   New-Item -ItemType Directory -Force -Path $work | Out-Null
   try {
     # ---- 1. SDK ------------------------------------------------------------------------------------------------------
-    if (-not $SkipSdk) { Install-Sdk $dirAbs $Channel $Quality $Version $work }
+    if (-not $SkipSdk) { Install-Sdk $dirAbs $work }
     $dotnetExe = Get-DotnetExe $dirAbs
     if (-not (Test-Path $dotnetExe)) { Fail "no dotnet in $dirAbs" }
     # The newest SDK in the folder, from the folder itself: `dotnet --version` would obey a global.json pinned to an older one
     $sdkVersion = Get-NewestDir (Join-Path $dirAbs 'sdk')
     if (-not $sdkVersion) { Fail "no SDK in $dirAbs/sdk" }
-    $band = Get-Band $sdkVersion; $label = Get-Label $band; $major = Get-Major $sdkVersion; $prev = $major - 1
-    $manifestsDir = Join-Path (Join-Path $dirAbs 'sdk-manifests') $band
+    $band = Get-Band $sdkVersion; $major = Get-Major $sdkVersion; $prev = $major - 1
+    $manifestsRoot = Join-Path $dirAbs 'sdk-manifests'
     Write-Log "SDK $sdkVersion (band $band) in $dirAbs"
-    New-Item -ItemType Directory -Force -Path $manifestsDir | Out-Null
     # dotnet commands run from an empty directory: a global.json up the tree would select another SDK
     $runDir = Join-Path $work 'run'; New-Item -ItemType Directory -Force -Path $runDir | Out-Null
     function Invoke-Dotnet([string[]]$Arguments, [switch]$IgnoreFailure) {
       Push-Location $runDir
       try {
-        $env:DOTNET_ROOT = $dirAbs; $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'; $env:DOTNET_NOLOGO = '1'
+        $env:DOTNET_ROOT = $dirAbs; $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'; $env:DOTNET_NOLOGO = '1'; $env:DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
         & $dotnetExe @Arguments
         if ($LASTEXITCODE -ne 0 -and -not $IgnoreFailure) { Fail "dotnet $($Arguments -join ' ') failed with exit code $LASTEXITCODE" }
       } finally { Pop-Location }
     }
 
     # ---- 2. Feeds ----------------------------------------------------------------------------------------------------
-    $feedList = Get-FeedList $major $band
+    $feedList = Get-FeedList $major (Get-InstalledCommit $dirAbs $sdkVersion)
 
     # ---- 3. Manifests of this band -----------------------------------------------------------------------------------
     $manifestsChanged = $false
@@ -507,34 +637,42 @@ function Invoke-Main {
       if (Test-Path $p) { $ids = @(Get-Content $p); break }
     }
     if ($ids.Count -eq 0) {
-      $ids = @(Get-ChildItem -Path (Join-Path $dirAbs 'sdk-manifests') -Directory | Get-ChildItem -Directory | ForEach-Object Name | Where-Object { $_ -ne 'workloadsets' } | Sort-Object -Unique)
+      $ids = @(Get-ChildItem -Path $manifestsRoot -Directory | Get-ChildItem -Directory | ForEach-Object Name | Where-Object { $_ -ne 'workloadsets' } | Sort-Object -Unique)
     }
     Write-Log "Manifests ($band):"
     foreach ($rawId in $ids) {
       $id = $rawId.Trim().ToLowerInvariant()
       if (-not $id) { continue }
-      $pkg = "$id.manifest-$band"
-      $best = Select-ManifestVersion $pkg $feedList $label
-      if ($null -eq $best) {
-        $have = @(Get-ChildItem -Path (Join-Path $dirAbs 'sdk-manifests') -Directory -ErrorAction SilentlyContinue |
-          ForEach-Object { Join-Path $_.FullName $id } | Where-Object { Test-Path $_ } |
-          ForEach-Object { Get-ChildItem $_ -Directory | ForEach-Object FullName }) | Select-Object -Last 1
-        Write-Log "  ${id}: no $pkg on any feed, keeping the SDK's $(if ($have) { $have } else { '<none>' })"
-        continue
+      $target = Join-Path $manifestsRoot "$band/$id"
+      if (Test-Path (Join-Path $target $sdkVersion)) {
+        # built together with this SDK (the runtime's manifests): a newer one would pair it with another build's packs
+        $best = [pscustomobject]@{ Band = $band; Version = $sdkVersion; Feed = '-' }
+        Write-Log "  ${id}: $sdkVersion (the SDK's own)"
+      } else {
+        $best = Find-Manifest $id $band $feedList $manifestsRoot
+        if ($null -eq $best) {
+          $have = @(Get-ChildItem -Path $manifestsRoot -Directory -ErrorAction SilentlyContinue |
+            ForEach-Object { Join-Path $_.FullName $id } | Where-Object { Test-Path $_ } |
+            ForEach-Object { Get-ChildItem $_ -Directory | ForEach-Object FullName }) | Select-Object -Last 1
+          Write-Log "  ${id}: no $id.manifest-$band on any feed, keeping the SDK's $(if ($have) { $have } else { '<none>' })"
+          continue
+        }
+        $target = Join-Path $manifestsRoot "$($best.Band)/$id"
+        $dest = Join-Path $target $best.Version
+        if (Test-Path $dest) { Write-Log "  ${id}: $($best.Version) (present)" }
+        else {
+          Write-Log "  ${id}: $($best.Version)  ($(Get-FeedName $best.Feed))"
+          $data = Get-ManifestPackage $best.Feed "$id.manifest-$($best.Band)" $best.Version $work
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Copy-Item -Path (Join-Path $data '*') -Destination $dest -Recurse -Force
+          $manifestsChanged = $true
+        }
       }
-      $target = Join-Path $manifestsDir $id
-      if (Test-Path (Join-Path $target $best.Version)) { Write-Log "  ${id}: $($best.Version) (present)"; continue }
-      Write-Log "  ${id}: $($best.Version)  ($(Get-FeedName $best.Feed))"
-      $zip = Join-Path $work "$pkg.zip"
-      Invoke-WebRequest -Uri "$(Get-FlatUrl $best.Feed)/$pkg/$($best.Version)/$pkg.$($best.Version).nupkg" -OutFile $zip -TimeoutSec $HttpTimeout
-      $extract = Join-Path $work 'pkg'
-      if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
-      Expand-Archive -Path $zip -DestinationPath $extract
-      if (Test-Path $target) { Remove-Item -Recurse -Force $target }
-      $dest = Join-Path $target $best.Version
-      New-Item -ItemType Directory -Force -Path $dest | Out-Null
-      Copy-Item -Path (Join-Path (Join-Path $extract 'data') '*') -Destination $dest -Recurse -Force
-      $manifestsChanged = $true
+      # the resolver takes the highest version folder, so the chosen one must be the only one
+      foreach ($d in Get-ChildItem $target -Directory) {
+        if ($d.Name -ne $best.Version) { Remove-Item -Recurse -Force $d.FullName; $manifestsChanged = $true }
+      }
+      if ($best.Feed -ne '-') { Add-ManifestFeeds $feedList $best.Feed "$id.manifest-$($best.Band)" $best.Version (Join-Path $target $best.Version) }
     }
     # manifest versions pinned by an earlier install would override the folders above; the SDK keeps that pin under
     # metadata/workloads/<ProcessArchitecture>/<band>/InstallState (Arm64, X64, ...), so glob over the architecture folder
@@ -553,12 +691,13 @@ function Invoke-Main {
     if (-not $feedList.Contains($NugetOrg)) { $feedList.Add($NugetOrg) }   # packs of released runtimes and tools
     $sources = @(); foreach ($f in $feedList) { $sources += '--source'; $sources += $f }
     $workloadList = @(($Workloads -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    # a workload no manifest of the band defines (no maui on an alpha yet) is skipped: the installer would otherwise
-    # take it from the SDK's older bundled manifest
+    # a workload that no manifest of the SDK's bands defines ends the run before anything is installed: the installer
+    # would take it from an older manifest the SDK bundles, or leave it out of a run that looks successful
+    $bandDirs = @(Get-BandsFor $band | ForEach-Object { Join-Path $manifestsRoot $_ } | Where-Object { Test-Path $_ })
     if ($workloadList.Count -gt 0) {
-      $known = @(Get-ChildItem -Path $manifestsDir -Recurse -Filter 'WorkloadManifest.json' -File | ForEach-Object { Get-ManifestWorkloads $_.FullName })
-      $workloadList = @($workloadList | Where-Object {
-        if ($known -contains $_) { $true } else { Write-Log "  workload ${_}: no manifest of band $band defines it, skipped (see -ListWorkloads)"; $false } })
+      $known = @($bandDirs | ForEach-Object { Get-ChildItem $_ -Recurse -Filter 'WorkloadManifest.json' -File } | ForEach-Object { Get-ManifestWorkloads $_.FullName } | Sort-Object -Unique)
+      $undefined = @($workloadList | Where-Object { $known -notcontains $_ })
+      if ($undefined.Count -gt 0) { Fail "no manifest of band $band defines: $($undefined -join ', '). Nothing was installed; the workloads it has: $($known -join ' ')" }
     }
     if ($ManifestsOnly -or $workloadList.Count -eq 0) {
       if (-not $Workloads) { Write-Log "No workloads requested (-Workloads). Later: $dotnetExe workload install <id> --skip-manifest-update --skip-sign-check $($sources -join ' ')" }
@@ -603,10 +742,11 @@ function Invoke-Main {
       Set-Content -Path (Join-Path $cwd 'global.json') -Value $json -Encoding utf8
       Write-Log "global.json: SDK $sdkVersion from $rel"
     }
-    Write-Log "Manifests in ${manifestsDir}:"
-    foreach ($d in Get-ChildItem -Path $manifestsDir -Directory) {
-      if ($d.Name -eq 'workloadsets') { continue }
-      Write-Log "  $($d.Name): $(((Get-ChildItem $d.FullName -Directory | ForEach-Object Name) -join ' ')) "
+    Write-Log "Manifests in ${manifestsRoot}:"
+    foreach ($b in $bandDirs) {
+      foreach ($d in Get-ChildItem $b -Directory) {
+        if ($d.Name -ne 'workloadsets') { Write-Log "  $(Split-Path $b -Leaf)/$($d.Name): $(((Get-ChildItem $d.FullName -Directory | ForEach-Object Name) -join ' ')) " }
+      }
     }
     Write-Log "Workload commands look at the folder of the dotnet that runs them: use $dotnetExe workload list (builds need nothing)."
     Write-Log "If a restore fails with NU1102 on packages of this SDK's version, list its feed in a NuGet.config next to the project: $Dnceng/dotnet$major/nuget/v3/index.json"

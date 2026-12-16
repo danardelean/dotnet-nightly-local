@@ -21,14 +21,11 @@
 #   -v, --version VERSION     an exact SDK version instead of the newest build of the channel
 #   -w, --workloads LIST      workloads to install, comma-separated: maui, ios, android, maui-android, wasm-tools,
 #                             aspire ... (default: none, the SDK and the refreshed manifests only)
-#   -b, --maui-branch BRANCH  dotnet/maui branch whose NuGet.config lists the feeds its build uses: release branches of
-#                             dotnet/macios and dotnet/android publish to isolated darc-pub-* feeds, and that file names
-#                             them. "auto" (default) derives it from the SDK band: release/<major>.0.1xx-<label> for
-#                             a preview or rc band, net<major>.0 for a release band, main for an alpha, plus the
-#                             previous major's release branches for an alpha (their isolated feeds hold the compat
-#                             packs the alpha's iOS and Android workloads still need); "none" to skip
+#   -b, --maui-branch BRANCH  also search the feeds that the NuGet.config of this dotnet/maui branch lists (default: none;
+#                             the feeds normally follow from the builds themselves, see "How it works")
 #   -f, --feeds LIST          extra NuGet v3 feeds to search for manifests and packs, comma-separated
-#       --no-default-feeds    do not search the default feeds: the dotnet<major> feed on dnceng and nuget.org
+#       --no-default-feeds    search only --feeds and --maui-branch: not the dotnet<major> feed, nuget.org, the isolated
+#                             feeds of the builds' own commits, nor the CI feed
 #       --compat-runtime VER  runtime version for the previous major's compat manifests. By default they are patched
 #                             only when the runtime they reference is not on nuget.org yet, to the newest one that is;
 #                             an explicit VER is always applied
@@ -44,68 +41,96 @@
 #
 # How it works
 #   1. SDK: the official dotnet-install script, --install-dir DIR, nothing on PATH.
-#   2. Manifests: a daily SDK bundles stale baseline workload manifests (preview-era iOS / MAUI, in an older band folder
-#      that it falls back to). For every manifest id the SDK lists (KnownWorkloadManifests.txt) the newest package of the
-#      SDK's own version band (<id>.Manifest-<band>) is downloaded from the feeds and placed in sdk-manifests/<band>/,
-#      what dotnet/maui's own build does. Builds of the band's own prerelease lane (its rc.N or preview.N label) win
-#      over other lanes that publish into the band.
-#   3. Compat manifests: the *-net<previous> workloads (pulled in by maui, ios, android, wasm-tools for apps on the
+#   2. Feeds: the dotnet<major> feed and nuget.org, plus the isolated feeds found from the builds' own provenance. A build
+#      with a final version number (an SDK 11.0.102 before its release day) is not on dotnet<major>: it goes to a feed named
+#      after its commit, darc-pub-<owner>-<repo>-<commit>, and the commit is in sdk/<version>/.version. Every workload
+#      manifest package names its repository and commit too, and the NuGet.config of that commit lists the isolated feeds of
+#      the older packs the manifest still refers to; a feed is used when it has a pack that the others lack. Nothing depends on how the branches of the day are called.
+#   3. Manifests: for every manifest id the SDK lists (KnownWorkloadManifests.txt) the newest package of the SDK's own
+#      version band (<id>.Manifest-<band>, or an earlier release band's: an 11.0.2xx SDK uses the 11.0.100 ones until it
+#      has its own) is placed in sdk-manifests/<band>/, what dotnet/maui's own build does. Builds of the band's own
+#      prerelease lane (its rc.N or preview.N label) win over other lanes that publish into the band, a manifest the SDK
+#      brought is never replaced by an older one, and those of the SDK's own build (the runtime ones) stay as they are.
+#      A workload that only exists as a CI build (maui for an alpha) is taken from the CI feed.
+#   4. Compat manifests: the *-net<previous> workloads (pulled in by maui, ios, android, wasm-tools for apps on the
 #      previous .NET) reference the previous runtime the SDK was built with, often a servicing release that reaches
 #      nuget.org only on Patch Tuesday. They are pointed at the newest public one instead; they are not used to build
 #      for the new .NET anyway.
-#   4. Packs: `dotnet workload install` with --skip-manifest-update (exactly the manifests placed above) from the same
+#   5. Packs: `dotnet workload install` with --skip-manifest-update (exactly the manifests placed above) from the same
 #      feeds plus nuget.org. `dotnet workload clean` drops packs of replaced manifests.
 set -euo pipefail
 
 INSTALL_SCRIPT_URL="https://builds.dotnet.microsoft.com/dotnet/scripts/v1/dotnet-install.sh"
 NUGET_ORG="https://api.nuget.org/v3/index.json"
+NUGET_ORG_FLAT="https://api.nuget.org/v3-flatcontainer"
 DNCENG="https://pkgs.dev.azure.com/dnceng/public/_packaging"
 BUILDS_TABLE_URL="https://raw.githubusercontent.com/dotnet/dotnet/main/docs/builds-table.md"
 AKAMS_CHANNELS_URL="https://raw.githubusercontent.com/dotnet/arcade/main/src/Microsoft.DotNet.Build.Tasks.Feed/src/model/PublishingConstants.cs"
+FEEDS_API="https://feeds.dev.azure.com/dnceng/public/_apis/packaging/feeds"
+RAW_GITHUB="https://raw.githubusercontent.com"
+SDK_HOSTS=(https://builds.dotnet.microsoft.com/dotnet https://ci.dot.net/public)
+CI_FEED="general-testing"   # where dotnet/maui's main branch publishes
 CURL=(curl -sSL --max-time 60)
+RETRY_DELAY=2
 
 log() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-# Version band of an SDK version: the patch number rounded down to the hundred and the preview/rc/alpha label kept,
-# the build number and an rtm/servicing label dropped (X.Y.Zpp-<label>.N.<build> -> X.Y.Z00-<label>.N)
-band_of() { echo "$1" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9])[0-9][0-9](-(preview|rc|alpha)\.[0-9]+)?.*$/\100\2/'; }
-# Prerelease label of a band (rc.N, preview.N, alpha.N), empty for a release band
-label_of() { case "$1" in *-*) echo "${1#*-}" ;; *) echo "" ;; esac; }
-major_of() { echo "${1%%.*}"; }
-# The dotnet/maui branch that builds against a band: release/<major>.0.1xx-<label without the dot> for a preview or
-# rc band, net<major>.0 for a release band, main for an alpha band
-maui_branch_for() {
-  local major label; major="$(major_of "$1")"; label="$(label_of "$1")"
-  case "$label" in
-    "") echo "net$major.0" ;;
-    alpha.*) echo "main" ;;
-    *) echo "release/$major.0.1xx-$(echo "$label" | tr -d .)" ;;
+# HTTP. GET prints the body and then the status on a line of its own (000 when nothing answered); timeouts, 429 and 5xx
+# are tried again.
+http_get() {
+  local out code try
+  for try in 1 2 3 4; do
+    out="$("${CURL[@]}" -w '\n%{http_code}' "$1" 2>/dev/null || true)"; code="${out##*$'\n'}"
+    case "$code" in 000|429|5??) [ "$try" = 4 ] || sleep "$((try * RETRY_DELAY))" ;; *) break ;; esac
+  done
+  printf '%s\n' "$out"
+}
+# The body of URL, nothing for a 404. Any other answer ends the run: a feed that is down must not pass for a feed that
+# does not have the package. (In $(...) only the subshell ends: callers add `|| exit 1`.)
+get_text() {
+  local out code; out="$(http_get "$1")"; code="${out##*$'\n'}"
+  case "$code" in
+    200) printf '%s\n' "${out%$'\n'*}" ;;
+    404) ;;
+    *) die "no usable answer from $1 (HTTP $code): nothing was decided on it, run the script again" ;;
   esac
 }
-# The dotnet/maui branches whose NuGet.config to read for a band, one per line: the band's own branch and, for an alpha
-# band, the previous major's release branches too (net<prev>.0 and the newest release/<prev>.0.1xx-*). main has not
-# branched for the new major yet, and the alpha's iOS and Android workloads carry compat packs of the previous major's
-# unreleased servicing builds, which sit on the isolated feeds only those branches name.
-maui_branches_for() {
-  local band="$1" primary prev heads; primary="$(maui_branch_for "$band")"; echo "$primary"
-  [ "$primary" = main ] && command -v git > /dev/null 2>&1 || return 0
-  prev=$(( $(major_of "$band") - 1 ))
-  heads="$(git ls-remote --heads https://github.com/dotnet/maui "refs/heads/net$prev.0" "refs/heads/release/$prev.0.1xx-*" 2>/dev/null \
-    | sed 's#.*refs/heads/##' || true)"
-  echo "$heads" | grep -x "net$prev.0" || true
-  # the newest release branch by its label's SemVer precedence (rc2 above preview7), through pick_highest
-  echo "$heads" | grep '^release/' | sed -E "s#^release/[0-9]+\.0\.1xx-([a-z]+)([0-9]+)\$#$prev.0.100-\1.\2\t&#" | pick_highest | cut -f2
+
+# Version band of an SDK version: the patch number rounded down to the hundred and the preview/rc/alpha label kept,
+# the build number and an rtm/servicing label dropped (X.Y.Zpp-<label>.N.<build> -> X.Y.Z00-<label>.N). A label directly
+# followed by the build number (X.Y.200-preview.<build>, the dailies of a later release band) names no lane: dropped too.
+band_of() { echo "$1" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9])[0-9][0-9](-(preview|rc|alpha)\.[0-9]{1,2}(\.|$))?.*$/\100\2/; s/\.$//'; }
+# The bands whose manifests an SDK of BAND can use, best first: its own, then the earlier release bands of the same X.Y
+bands_for() {
+  local base n; base="${1%%-*}"; n="${base##*.}"; n="${n%00}"
+  echo "$1"
+  while [ "$n" -gt 1 ]; do n=$((n - 1)); echo "${base%.*}.${n}00"; done
 }
+# Prerelease label of a band (rc.N, preview.N, alpha.N), empty for a release band
+label_of() { case "$1" in *-*) echo "${1#*-}" ;; *) echo "" ;; esac; }
+# The regular expression a version of that lane matches: the label itself, and for a preview the short form of the Apple
+# manifests too (...-net11-p7); empty for a release band
+lane_pattern() {
+  case "$1" in
+    "") ;;
+    preview.*) echo "(preview\.${1#*.}|-p${1#*.})([^0-9]|\$)" ;;
+    *) echo "${1%.*}\.${1#*.}([^0-9]|\$)" ;;
+  esac
+}
+major_of() { echo "${1%%.*}"; }
 
 # NuGet v3 flat container: <feed>/flat2/<id>/index.json lists the versions, <feed>/flat2/<id>/<v>/<id>.<v>.nupkg is the package.
 flat() {
   case "$1" in
-    "$NUGET_ORG") echo "https://api.nuget.org/v3-flatcontainer" ;;
+    "$NUGET_ORG") echo "$NUGET_ORG_FLAT" ;;
     *) echo "${1%/index.json}/flat2" ;;
   esac
 }
-versions() { "${CURL[@]}" -f "$(flat "$1")/$2/index.json" 2>/dev/null | tr -d ' \n' | grep -o '"versions":\[[^]]*\]' | grep -o '"[^"]*"' | tr -d '"' || true; }
+versions() {
+  local body; body="$(get_text "$(flat "$1")/$2/index.json")" || exit 1
+  echo "$body" | tr -d ' \r\n' | grep -o '"versions":\[[^]]*\]' | grep -o '"[^"]*"' | tr -d '"' | grep -v -x versions || true
+}
 
 # stdin: "version<TAB>anything" lines; stdout: the line with the highest version by Semantic Versioning precedence
 # (numeric core, a release above its prereleases, prerelease fields compared one by one, numeric < alphanumeric).
@@ -134,7 +159,8 @@ pick_highest() {
 # Newest released MAJOR.0.x runtime on nuget.org (Microsoft.NETCore.App.Ref)
 newest_public_runtime() {
   # no match is a result (the previous major may have no release yet), not a failure under pipefail
-  versions "$NUGET_ORG" microsoft.netcore.app.ref | { grep -E "^$1\.0\.[0-9]+\$" || true; } | sed 's/$/	/' | pick_highest | cut -f1
+  local all; all="$(versions "$NUGET_ORG" microsoft.netcore.app.ref)" || exit 1
+  echo "$all" | { grep -E "^$1\.0\.[0-9]+\$" || true; } | sed 's/$/	/' | pick_highest | cut -f1
 }
 
 # True when version A is newer than version B by SemVer precedence
@@ -168,14 +194,32 @@ patch_compat_manifests() {
 # to the build's own URL, which carries the version (.../Sdk/<version>/dotnet-sdk-<version>-<rid>.tar.gz); a HEAD
 # request follows it without downloading. An unknown aka.ms path does not 404 but lands on a Microsoft search page,
 # hence the pattern check.
-channel_version() {
+channel_url() {
   local url path="$1/${2:-daily}"
   [ "${2:-daily}" = ga ] && path="$1"
-  url="$(curl -sSIL --max-time 60 -o /dev/null -w '%{url_effective}' "https://aka.ms/dotnet/$path/dotnet-sdk-linux-x64.tar.gz" 2>/dev/null || true)"
-  case "$url" in
-    *dotnet-sdk-*-linux-x64.tar.gz) echo "$url" | sed -E 's#.*/dotnet-sdk-(.+)-linux-x64\.tar\.gz$#\1#' ;;
-    *) echo "?" ;;
-  esac
+  url="$(curl -sSIL --retry 4 --max-time 60 -o /dev/null -w '%{url_effective}' "https://aka.ms/dotnet/$path/dotnet-sdk-linux-x64.tar.gz" 2>/dev/null || true)"
+  case "$url" in */dotnet-sdk-*-linux-x64.tar.gz) echo "$url" ;; esac
+}
+# The SDK version behind an archive URL; a build with a final version number carries only that in the file name, and its
+# own build number in the folder: "11.0.102 (build 11.0.102-servicing.<build>)"
+url_version() {
+  local version build
+  version="$(echo "$1" | sed -E 's#.*/dotnet-sdk-(.+)-linux-x64\.tar\.gz$#\1#')"; build="$(basename "$(dirname "$1")")"
+  [ "$version" = "$build" ] && echo "$version" || echo "$version (build $build)"
+}
+channel_version() { local url; url="$(channel_url "$@")"; [ -n "$url" ] && url_version "$url" || echo "?"; }
+# The folder of an exact build: released ones are on builds.dotnet.microsoft.com, dailies on ci.dot.net
+version_url() {
+  local base text
+  for base in "${SDK_HOSTS[@]}"; do
+    text="$(get_text "$base/Sdk/$1/productCommit-linux-x64.txt")" || exit 1
+    [ -z "$text" ] || { echo "$base/Sdk/$1"; return 0; }
+  done
+}
+# The build in a folder of those hosts, as "SDK version<TAB>commit of dotnet/dotnet"
+build_of() {
+  local text; text="$(get_text "$1/productCommit-linux-x64.txt")" || exit 1
+  echo "$text" | sed -n -E 's/.*sdk_commit="([0-9a-f]+)".*sdk_version="([^"]+)".*/\2	\1/p'
 }
 table_channels() {
   "${CURL[@]}" -f "$BUILDS_TABLE_URL" | grep -o 'aka\.ms/dotnet/[^/)" ]*/daily' | sed 's#aka\.ms/dotnet/##; s#/daily##' | sort -u
@@ -200,48 +244,162 @@ list_channels() {
   done
 }
 
+# Remove SDK VERSION and its runtime from DIR, with the packs and manifests of those versions: until its release day a
+# servicing SDK is rebuilt under the same final number, and neither dotnet-install nor the workload installer replaces
+# what already has the version it looks for
+remove_build() {
+  local dir="${1:?}" version="${2:?}" runtime
+  runtime="$(sed -n 's/.*<BundledNETCoreAppPackageVersion>\([^<]*\)<.*/\1/p' "$dir/sdk/$version/Microsoft.NETCoreSdk.BundledVersions.props" 2>/dev/null | head -1)"
+  find "$dir" -type d \( -name "$version" -o -name "${runtime:-$version}" \) -prune -exec rm -rf {} +
+}
+
 # Highest version folder under DIR/<sub>
 newest_dir() { ls -d "${1:?}"/*/ 2>/dev/null | xargs -n1 basename | sed 's/$/	/' | pick_highest | cut -f1; }
 
 # Short name of a feed for the log: the dnceng feed name, or nuget.org
-feed_name() { echo "$1" | sed -E 's#.*/_packaging/([^/]*)/.*#\1#; s#https://api.nuget.org.*#nuget.org#'; }
+feed_name() { case "$1" in "$NUGET_ORG") echo nuget.org ;; "$DNCENG"/*) echo "${1#"$DNCENG"/}" | cut -d/ -f1 ;; *) echo "$1" ;; esac; }
 
-# The feeds for a band, into the caller's `feeds` array: the dotnet<major> feed and nuget.org (a released preview or
-# RC has its manifests there), then the feeds of dotnet/maui's branches (dotnet<major>-transport and the isolated
-# darc-pub-* ones). Reads major, band, maui_branch, extra_feeds, default_feeds from the caller.
+feed_url() { echo "$DNCENG/$1/nuget/v3/index.json"; }
+add_feed() { local f; for f in "${feeds[@]+"${feeds[@]}"}"; do [ "$f" = "$1" ] && return 0; done; feeds+=("$1"); }
+# `dotnet workload install` stops at a source that does not exist, so the feeds found by name are checked first
+feed_exists() { local body; body="$(get_text "$1")" || exit 1; [ -n "$body" ]; }
+
+# The isolated feeds of a commit of REPO that exist: darc-pub-<owner>-<repo>-<first 8 digits>, then -1, -2 ... when the
+# commit was published again
+commit_feeds() {
+  local name n=0 url
+  name="darc-pub-$(echo "$1" | tr / -)-$(echo "$2" | cut -c1-8)"; url="$(feed_url "$name")"
+  while feed_exists "$url"; do echo "$url"; n=$((n + 1)); url="$(feed_url "$name-$n")"; done
+}
+# The dnceng feeds matching PATTERN that the NuGet.config of REPO at REF lists and that still exist
+config_feeds() {
+  local text f; text="$(get_text "$RAW_GITHUB/$1/$2/NuGet.config")" || exit 1
+  for f in $(echo "$text" | grep -o -E 'value="[^"]*/_packaging/[^"]*/nuget/v3/index\.json"' | sed -E 's#.*/_packaging/([^/]*)/.*#\1#' \
+      | grep -x -E "$3" || true); do
+    f="$(feed_url "$f")"; if feed_exists "$f"; then echo "$f"; fi
+  done
+}
+# The repository and commit a package was built from, "owner/repo<TAB>commit", from its .nuspec (nothing when not stated)
+package_source() {
+  local text; text="$(get_text "$(flat "$1")/$2/$3/$2.nuspec")" || exit 1
+  echo "$text" | tr '\n' ' ' | grep -o '<repository [^>]*>' \
+    | sed -n -E 's#.*url="https://github\.com/([^"]*)".*commit="([0-9a-f]+)".*#\1	\2#p; s#.*commit="([0-9a-f]+)".*url="https://github\.com/([^"]*)".*#\2	\1#p' | sed 's/\.git	/	/' || true
+}
+
+# The feeds to search for manifests, into the caller's `feeds` array: dotnet<major> and nuget.org (a released preview or
+# RC has its manifests there), the isolated feeds of the SDK's own commit, then --maui-branch and --feeds. Reads major,
+# commit, maui_branch, extra_feeds, default_feeds from the caller.
 collect_feeds() {
-  local f b pattern="dotnet$major[^/]*|darc-pub-[^/]*"
+  local f list
   feeds=()
-  add_feed() { for f in "${feeds[@]+"${feeds[@]}"}"; do [ "$f" = "$1" ] && return 0; done; feeds+=("$1"); }
-  if [ "$default_feeds" = 1 ]; then add_feed "$DNCENG/dotnet$major/nuget/v3/index.json"; add_feed "$NUGET_ORG"; fi
-  [ "$maui_branch" = "auto" ] && maui_branch="$(maui_branches_for "$band" | tr '\n' ' ' | sed 's/ $//')"
-  if [ "$maui_branch" != "none" ]; then
-    for b in $maui_branch; do
-      for f in $("${CURL[@]}" -f "https://raw.githubusercontent.com/dotnet/maui/$b/NuGet.config" 2>/dev/null \
-          | grep -o 'value="https://pkgs.dev.azure.com/dnceng/public/_packaging/[^"]*"' | cut -d'"' -f2 \
-          | grep -E "/($pattern)/nuget/v3/index.json\$" || true); do add_feed "$f"; done
-      pattern="darc-pub-[^/]*"   # a previous-major branch contributes its isolated feeds only
-    done
+  if [ "$default_feeds" = 1 ]; then
+    add_feed "$NUGET_ORG"   # first: of a version several feeds have, the public copy is taken
+    f="$(feed_url "dotnet$major")"; if feed_exists "$f"; then add_feed "$f"; fi
+    if [ -n "$commit" ]; then
+      list="$(commit_feeds dotnet/dotnet "$commit")" || exit 1
+      for f in $list; do add_feed "$f"; done
+    fi
   fi
+  case "$maui_branch" in
+    none|auto) ;;
+    *) list="$(config_feeds dotnet/maui "$maui_branch" "dotnet$major|dotnet$major-transport|darc-pub-.*")" || exit 1
+       [ -n "$list" ] || die "no feeds in the NuGet.config of dotnet/maui's $maui_branch (see --maui-branch)"
+       for f in $list; do add_feed "$f"; done ;;
+  esac
   for f in $(echo "$extra_feeds" | tr ',' ' '); do add_feed "$f"; done
   [ ${#feeds[@]} -gt 0 ] || die "no feeds to search (see --feeds)"
-  log "Feeds:"; [ "$maui_branch" = "none" ] || log "  (from dotnet/maui NuGet.config: $maui_branch)"
+  log "Feeds:"
   for f in "${feeds[@]}"; do log "  $f"; done
 }
 
-# The newest build of manifest package PKG across the feeds, as "version<TAB>feed" (empty when none). Builds of the
-# band's own prerelease lane come first: other lanes publish into the band too, and a preview build from main can
-# outrank the band's rc build by version alone. Reads feeds, label, work from the caller.
+# True when FEED has VERSION of package PKG
+has_package() { local all; all="$(versions "$1" "$2")" || exit 1; echo "$all" | grep -q -x -F -- "$3"; }
+# The packages behind the packs of a WorkloadManifest.json, "id<TAB>version", lowercase; of a pack with one package per
+# host, the first
+manifest_packs() {
+  perl -MJSON::PP -0777 -ne 's/^\s*\/\/[^\n]*//mg; s/,(\s*[}\]])/$1/g; my $d = eval { decode_json($_) } or exit 0; my %p = %{ $d->{packs} || {} };
+    for my $n (sort keys %p) { my $a = $p{$n}{"alias-to"}; my $id = $a && %$a ? $a->{(sort keys %$a)[0]} : $n; print lc($id), "\t$p{$n}{version}\n" }' "$1" | sort -u
+}
+# Add to `feeds` what the packs of manifest package PKG VERSION, found on FEED and placed in FOLDER, need: FEED itself,
+# and for the packs on none of the feeds so far those of the isolated feeds that have them, among the feeds of the commit
+# the manifest was built from and the ones the NuGet.config of that commit lists. A manifest on nuget.org is a released one:
+# so are its packs. Reads default_feeds from the caller.
+add_manifest_feeds() {
+  local feed="$1" pkg="$2" version="$3" folder="$4" source repo sha more f id v packs missing="" still before=${#feeds[@]}
+  [ "$feed" != "$NUGET_ORG" ] || return 0
+  add_feed "$feed"
+  if [ "$default_feeds" = 1 ]; then
+    packs="$(manifest_packs "$folder/WorkloadManifest.json")"
+    while IFS='	' read -r id v; do
+      [ -n "$id" ] || continue
+      for f in "$feed" "${feeds[@]}"; do if has_package "$f" "$id" "$v"; then continue 2; fi; done
+      missing="$missing$id	$v
+"
+    done <<< "$packs"
+    if [ -n "$missing" ]; then
+      source="$(package_source "$feed" "$pkg" "$version")" || exit 1
+      repo="${source%%	*}"; sha="${source#*	}"; more=""
+      if [ -n "$source" ]; then
+        more="$(commit_feeds "$repo" "$sha")" || exit 1
+        f="$(config_feeds "$repo" "$sha" 'darc-pub-.*')" || exit 1
+        more="$more $f"
+      fi
+      for f in $more; do
+        still=""
+        while IFS='	' read -r id v; do
+          [ -n "$id" ] || continue
+          if has_package "$f" "$id" "$v"; then add_feed "$f"; else still="$still$id	$v
+"; fi
+        done <<< "$missing"
+        missing="$still"
+        [ -n "$missing" ] || break
+      done
+    fi
+  fi
+  for f in "${feeds[@]:$before}"; do log "      + $(feed_name "$f")"; done
+  [ -z "$missing" ] || printf '%s' "$missing" | while IFS='	' read -r id v; do log "      ! $id $v is on none of the feeds: a workload that needs it will not install"; done
+}
+
+# The newest build of manifest package PKG, as "version<TAB>feed" (empty when none), across the feeds given after HAVE, the
+# versions already in the folder (space-separated; "-" stands for their feed unless one of the feeds has them too).
+# Builds of the band's own prerelease lane come first: other lanes publish into the band too, and a preview build from
+# main can outrank the band's rc build by version alone. Reads work from the caller.
 select_manifest() {
-  local pkg="$1" f v
+  local pkg="$1" have="$2" f v list lane; shift 2
   : > "$work/candidates"
-  for f in "${feeds[@]}"; do
-    for v in $(versions "$f" "$pkg"); do printf '%s\t%s\n' "$v" "$f" >> "$work/candidates"; done
+  for f in "$@"; do
+    list="$(versions "$f" "$pkg")" || exit 1
+    for v in $list; do printf '%s\t%s\n' "$v" "$f" >> "$work/candidates"; done
   done
-  if [ -n "$label" ] && grep -q -F -- "$label" "$work/candidates"; then
-    grep -F -- "$label" "$work/candidates" > "$work/candidates.lane" && mv "$work/candidates.lane" "$work/candidates"
+  for v in $have; do cut -f1 "$work/candidates" | grep -q -x -F -- "$v" || printf '%s\t-\n' "$v" >> "$work/candidates"; done
+  lane="$(lane_pattern "$(label_of "${pkg##*.manifest-}")")"
+  if [ -n "$lane" ] && cut -f1 "$work/candidates" | grep -q -E -- "$lane"; then
+    LANE="$lane" awk -F '\t' '$1 ~ ENVIRON["LANE"]' "$work/candidates" > "$work/candidates.lane" && mv "$work/candidates.lane" "$work/candidates"
   fi
   pick_highest < "$work/candidates"
+}
+
+# The manifest of ID for an SDK of BAND, as "band<TAB>version<TAB>feed" (empty when none): the first of the SDK's bands
+# that has one, on the feeds or already under MANIFESTS (an sdk-manifests folder, "" for none). When no feed has one for
+# the SDK's own band, the CI feed is searched too. Reads feeds, default_feeds, work from the caller.
+find_manifest() {
+  local id="$1" band="$2" manifests="$3" b have chosen
+  for b in $(bands_for "$band"); do
+    have=""; [ -z "$manifests" ] || have="$(ls "$manifests/$b/$id" 2>/dev/null | tr '\n' ' ' || true)"
+    chosen="$(select_manifest "$id.manifest-$b" "$have" "${feeds[@]}")" || exit 1
+    [ -z "$chosen" ] || [ "${chosen#*	}" = - ] || break
+    if [ "$default_feeds" = 1 ] && [ "$b" = "$band" ]; then
+      chosen="$(select_manifest "$id.manifest-$b" "$have" "$(feed_url "$CI_FEED")")" || exit 1
+    fi
+    [ -z "$chosen" ] || break
+  done
+  [ -z "$chosen" ] || printf '%s\t%s\n' "$b" "$chosen"
+}
+
+# Download manifest package PKG VERSION from FEED and leave its data/ folder in $work/data
+download_manifest() {
+  "${CURL[@]}" -f --retry 4 "$(flat "$1")/$2/$3/$2.$3.nupkg" -o "$work/manifest.nupkg" || die "could not download $2 $3 from $(feed_name "$1")"
+  rm -rf "${work:?}/data" && unzip -q -o "$work/manifest.nupkg" 'data/*' -d "$work"
 }
 
 # The manifest ids to look for on the feeds, lowercase, one per line: every *.manifest-<band> package the dnceng feeds
@@ -249,14 +407,13 @@ select_manifest() {
 # KnownWorkloadManifests.txt (nuget.org's search does not return these packages, its flat index does; each id is then
 # probed on every feed and the absent ones are skipped). Reads feeds, band, major from the caller.
 discover_manifest_ids() {
-  local f name n
+  local f n list
   {
     for f in "${feeds[@]}"; do
       case "$f" in
         "$DNCENG"/*)
-          name="$(feed_name "$f")"
-          "${CURL[@]}" -f "https://feeds.dev.azure.com/dnceng/public/_apis/packaging/feeds/$name/packages?packageNameQuery=manifest-$band&api-version=7.1&\$top=500" 2>/dev/null \
-            | tr -d '\n' | grep -o '"name": *"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/' || true ;;
+          list="$(get_text "$FEEDS_API/$(feed_name "$f")/packages?packageNameQuery=manifest-$band&api-version=7.1&\$top=500")" || exit 1
+          echo "$list" | tr -d '\r\n' | grep -o '"name": *"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/' || true ;;
       esac
     done | tr '[:upper:]' '[:lower:]' | grep -E "\.manifest-$band\$" | grep -v '\.msi\.' | sed "s/\.manifest-$band\$//" || true
     for n in android ios maccatalyst macos tvos maui; do echo "microsoft.net.sdk.$n"; done
@@ -274,32 +431,32 @@ manifest_workloads() {
 }
 
 # --list-workloads: the manifests of a channel's band on the feeds and the workload ids each defines, without
-# downloading the SDK. The SDK version comes from the channel's archive link (or --version), the band from it, the
-# feeds as for an install. Reads channel, quality, version, maui_branch, extra_feeds, default_feeds, work from main.
+# downloading the SDK. The build (version and commit) comes from the channel's archive link (or --version), the band from
+# the version, the feeds as for an install. Reads channel, quality, version, maui_branch, extra_feeds, default_feeds, work
+# from main.
 show_workloads() {
-  local sdk_version="$version" band label major feeds=() ids id pkg chosen best best_feed workloads found="" missing=""
-  if [ -z "$sdk_version" ]; then
-    sdk_version="$(channel_version "$channel" "$quality")"
-    [ "$sdk_version" != "?" ] || die "no SDK archive behind https://aka.ms/dotnet/$channel (see --list-channels)"
-  fi
-  band="$(band_of "$sdk_version")"; label="$(label_of "$band")"; major="$(major_of "$sdk_version")"
+  local url build sdk_version commit band major feeds=() ids id chosen b best best_feed workloads found="" missing=""
+  if [ -n "$version" ]; then url="$(version_url "$version")" || exit 1; else url="$(channel_url "$channel" "$quality")"; url="${url%/*}"; fi
+  [ -n "$url" ] || die "no SDK archive behind ${version:-https://aka.ms/dotnet/$channel} (see --list-channels)"
+  build="$(build_of "$url")" || exit 1
+  [ -n "$build" ] || die "no build information in $url"
+  sdk_version="${build%%	*}"; commit="${build#*	}"
+  band="$(band_of "$sdk_version")"; major="$(major_of "$sdk_version")"
   log "SDK $sdk_version (band $band)${channel:+, channel $channel}"
   collect_feeds
   log "Manifests ($band) and the workloads each defines:"
-  ids="$(discover_manifest_ids)"
-  [ -n "$ids" ] || die "no *.manifest-$band package on any of the feeds"
+  ids="$(discover_manifest_ids)" || exit 1
   for id in $ids; do
-    pkg="$id.manifest-$band"
-    chosen="$(select_manifest "$pkg")"
+    chosen="$(find_manifest "$id" "$band" "")" || exit 1
     [ -n "$chosen" ] || continue
-    best="$(echo "$chosen" | cut -f1)"; best_feed="$(echo "$chosen" | cut -f2)"
-    "${CURL[@]}" -f "$(flat "$best_feed")/$pkg/$best/$pkg.$best.nupkg" -o "$work/$pkg.nupkg"
-    unzip -p "$work/$pkg.nupkg" data/WorkloadManifest.json > "$work/wm.json" 2>/dev/null || : > "$work/wm.json"
-    log "  $id: $best  ($(feed_name "$best_feed"))"
-    workloads="$(manifest_workloads "$work/wm.json" | tr '\n' ' ' | sed 's/ $//')"
+    b="$(echo "$chosen" | cut -f1)"; best="$(echo "$chosen" | cut -f2)"; best_feed="$(echo "$chosen" | cut -f3)"
+    download_manifest "$best_feed" "$id.manifest-$b" "$best"
+    log "  $id: $best  ($(feed_name "$best_feed"))$([ "$b" = "$band" ] || echo ", band $b")"
+    workloads="$([ ! -f "$work/data/WorkloadManifest.json" ] || manifest_workloads "$work/data/WorkloadManifest.json" | tr '\n' ' ' | sed 's/ $//')"
     log "      ${workloads:-(abstract workloads only: extended by others)}"
     found="$found $id"
   done
+  [ -n "$found" ] || die "no *.manifest-$band package on any of the feeds"
   # the ids an SDK with the mobile workloads knows, so that a lane that lacks one says so
   for id in microsoft.net.sdk.android microsoft.net.sdk.ios microsoft.net.sdk.maccatalyst microsoft.net.sdk.macos microsoft.net.sdk.tvos microsoft.net.sdk.maui; do
     case " $found " in *" $id "*) ;; *) missing="$missing $id" ;; esac
@@ -309,7 +466,7 @@ show_workloads() {
 }
 
 main() {
-  local dir="./.dotnet" channel="" quality="daily" version="" workloads="" maui_branch="auto"
+  local dir="./.dotnet" channel="" quality="daily" version="" workloads="" maui_branch="none"
   local extra_feeds="" default_feeds=1 compat_runtime="" global_json=1 skip_sdk=0 manifests_only=0 prune=0 clean=0 list_workloads=0
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -369,7 +526,16 @@ main() {
 
   # ---- 1. SDK ----------------------------------------------------------------------------------------------------------
   if [ "$skip_sdk" = 0 ]; then
-    "${CURL[@]}" "$INSTALL_SCRIPT_URL" -o "$work/dotnet-install.sh"
+    local url build installed
+    if [ -n "$version" ]; then url="$(version_url "$version")" || exit 1; else url="$(channel_url "$channel" "$quality")"; url="${url%/*}"; fi
+    [ -n "$url" ] || die "no SDK archive behind ${version:-https://aka.ms/dotnet/$channel} (see --list-channels)"
+    build="$(build_of "$url")" || exit 1
+    installed="$(head -1 "$dir/sdk/${build%%	*}/.version" 2>/dev/null | tr -d '\r' || true)"
+    if [ -n "$build" ] && [ -n "$installed" ] && [ "$installed" != "${build#*	}" ]; then
+      log "SDK ${build%%	*} in $dir is the build of commit $(echo "$installed" | cut -c1-8), today's is $(echo "${build#*	}" | cut -c1-8): replacing it"
+      remove_build "$dir" "${build%%	*}"
+    fi
+    "${CURL[@]}" -f --retry 4 "$INSTALL_SCRIPT_URL" -o "$work/dotnet-install.sh"
     if [ -n "$version" ]; then
       # --version and --quality are mutually exclusive; dailies are served from ci.dot.net/public, one of the script's feeds
       bash "$work/dotnet-install.sh" --version "$version" --install-dir "$dir" --no-path
@@ -382,14 +548,14 @@ main() {
   # The newest SDK in the folder, from the folder itself: `dotnet --version` would obey a global.json pinned to an older one
   local sdk_version; sdk_version="$(newest_dir "$dir/sdk")"
   [ -n "$sdk_version" ] || die "no SDK in $dir/sdk"
-  local band label major prev
-  band="$(band_of "$sdk_version")"; label="$(label_of "$band")"; major="$(major_of "$sdk_version")"; prev=$((major - 1))
-  local manifests_dir="$dir/sdk-manifests/$band"
+  # sdk/<version>/.version: the commit of dotnet/dotnet, the version, the rid, the full build version
+  local band major prev commit
+  band="$(band_of "$sdk_version")"; major="$(major_of "$sdk_version")"; prev=$((major - 1))
+  commit="$(head -1 "$dir/sdk/$sdk_version/.version" 2>/dev/null | tr -d '\r' || true)"
   log "SDK $sdk_version (band $band) in $dir"
-  mkdir -p "$manifests_dir"
   # dotnet commands run from an empty directory: a global.json up the tree would select another SDK
   local run_dir="$work/run"; mkdir -p "$run_dir"
-  dotnet() { (cd "$run_dir" && DOTNET_ROOT="$dir" DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 "$dir/dotnet" "$@"); }
+  dotnet() { (cd "$run_dir" && DOTNET_ROOT="$dir" DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_GENERATE_ASPNET_CERTIFICATE=false "$dir/dotnet" "$@"); }
 
   # ---- 2. Feeds --------------------------------------------------------------------------------------------------------
   local feeds=() f
@@ -405,28 +571,38 @@ main() {
     ls -d "$dir"/sdk-manifests/*/*/ | xargs -n1 basename | grep -v '^workloadsets$' | sort -u > "$ids"
   fi
   log "Manifests ($band):"
-  local id pkg v chosen best best_feed have target manifests_changed=0
+  local id b v chosen best best_feed have target d manifests_changed=0
   while IFS= read -r id || [ -n "$id" ]; do
     id="$(echo "$id" | tr -d '\r' | tr '[:upper:]' '[:lower:]')"
     [ -z "$id" ] && continue
-    pkg="$id.manifest-$band"
-    chosen="$(select_manifest "$pkg")"
-    best="${chosen%%	*}"; best_feed="${chosen#*	}"
-    if [ -z "$best" ]; then
-      have="$(ls -d "$dir"/sdk-manifests/*/"$id"/*/ 2>/dev/null | tail -1 || true)"
-      log "  $id: no $pkg on any feed, keeping the SDK's ${have:-<none>}"
-      continue
+    target="$dir/sdk-manifests/$band/${id:?}"
+    if [ -d "$target/$sdk_version" ]; then
+      # built together with this SDK (the runtime's manifests): a newer one would pair it with another build's packs
+      b="$band"; best="$sdk_version"; best_feed="-"
+      log "  $id: $best (the SDK's own)"
+    else
+      chosen="$(find_manifest "$id" "$band" "$dir/sdk-manifests")" || exit 1
+      if [ -z "$chosen" ]; then
+        have="$(ls -d "$dir"/sdk-manifests/*/"$id"/*/ 2>/dev/null | tail -1 || true)"
+        log "  $id: no $id.manifest-$band on any feed, keeping the SDK's ${have:-<none>}"
+        continue
+      fi
+      b="$(echo "$chosen" | cut -f1)"; best="$(echo "$chosen" | cut -f2)"; best_feed="$(echo "$chosen" | cut -f3)"
+      target="$dir/sdk-manifests/${b:?}/${id:?}"
+      if [ -d "$target/$best" ]; then
+        log "  $id: $best (present)"
+      else
+        log "  $id: $best  ($(feed_name "$best_feed"))"
+        download_manifest "$best_feed" "$id.manifest-$b" "$best"
+        mkdir -p "$target/$best" && cp -R "$work/data/." "$target/$best/"
+        manifests_changed=1
+      fi
     fi
-    target="${manifests_dir:?}/${id:?}"
-    if [ -d "$target/$best" ]; then
-      log "  $id: $best (present)"
-      continue
-    fi
-    log "  $id: $best  ($(feed_name "$best_feed"))"
-    "${CURL[@]}" -f "$(flat "$best_feed")/$pkg/$best/$pkg.$best.nupkg" -o "$work/$pkg.nupkg"
-    rm -rf "${work:?}/data" && unzip -q -o "$work/$pkg.nupkg" 'data/*' -d "$work"
-    rm -rf "${target:?}" && mkdir -p "$target/$best" && cp -R "$work/data/." "$target/$best/"
-    manifests_changed=1
+    # the resolver takes the highest version folder, so the chosen one must be the only one
+    for d in "$target"/*/; do
+      [ "$(basename "$d")" = "$best" ] || { rm -rf "${d:?}"; manifests_changed=1; }
+    done
+    [ "$best_feed" = - ] || add_manifest_feeds "$best_feed" "$id.manifest-$b" "$best" "$target/$best"
   done < "$ids"
   # manifest versions pinned by an earlier install would override the folders above; the SDK keeps that pin under
   # metadata/workloads/<ProcessArchitecture>/<band>/InstallState (Arm64, X64, ...), so glob over the architecture folder
@@ -435,29 +611,29 @@ main() {
   # ---- 4. Compat manifests of the previous major ---------------------------------------------------------------------------
   if [ -n "$compat_runtime" ]; then
     patch_compat_manifests "$dir" "$prev" "$compat_runtime" force
-  elif compat_runtime="$(newest_public_runtime "$prev")" && [ -n "$compat_runtime" ]; then
-    patch_compat_manifests "$dir" "$prev" "$compat_runtime"
   else
-    log "  (no public .NET $prev runtime found on nuget.org: compat manifests left as they are)"
+    compat_runtime="$(newest_public_runtime "$prev")" || exit 1
+    if [ -n "$compat_runtime" ]; then patch_compat_manifests "$dir" "$prev" "$compat_runtime"
+    else log "  (no public .NET $prev runtime found on nuget.org: compat manifests left as they are)"; fi
   fi
 
   # ---- 5. Packs ----------------------------------------------------------------------------------------------------------
   local sources=()
   add_feed "$NUGET_ORG"   # packs of released runtimes and tools
   for f in "${feeds[@]}"; do sources+=(--source "$f"); done
-  # a workload no manifest of the band defines (no maui on an alpha yet) is skipped: the installer would otherwise take
-  # it from the SDK's older bundled manifest
-  local requested="$workloads" w m known=""
+  # a workload that no manifest of the SDK's bands defines ends the run before anything is installed: the installer would
+  # take it from an older manifest the SDK bundles, or leave it out of a run that looks successful
+  local w m known="" undefined=""
   if [ -n "$workloads" ]; then
-    known="$(for m in "$manifests_dir"/*/*/WorkloadManifest.json; do if [ -f "$m" ]; then manifest_workloads "$m"; fi; done)"
-    workloads=""
-    for w in $(echo "$requested" | tr ',' ' '); do
-      if echo "$known" | grep -q -x -- "$w"; then workloads="${workloads:+$workloads,}$w"
-      else log "  workload $w: no manifest of band $band defines it, skipped (see --list-workloads)"; fi
+    known="$(for b in $(bands_for "$band"); do for m in "$dir/sdk-manifests/$b"/*/*/WorkloadManifest.json; do
+      if [ -f "$m" ]; then manifest_workloads "$m"; fi; done; done | sort -u)"
+    for w in $(echo "$workloads" | tr ',' ' '); do
+      echo "$known" | grep -q -x -F -- "$w" || undefined="${undefined:+$undefined, }$w"
     done
+    [ -z "$undefined" ] || die "no manifest of band $band defines: $undefined. Nothing was installed; the workloads it has: $(echo "$known" | tr '\n' ' ')"
   fi
   if [ "$manifests_only" = 1 ] || [ -z "$workloads" ]; then
-    [ -n "$requested" ] || log "No workloads requested (-w). Later: $dir/dotnet workload install <id> --skip-manifest-update --skip-sign-check ${sources[*]}"
+    [ -n "$workloads" ] || log "No workloads requested (-w). Later: $dir/dotnet workload install <id> --skip-manifest-update --skip-sign-check ${sources[*]}"
   else
     # shellcheck disable=SC2046
     dotnet workload install $(echo "$workloads" | tr ',' ' ') --skip-manifest-update --skip-sign-check "${sources[@]}"
@@ -497,8 +673,12 @@ main() {
 JSON
     log "global.json: SDK $sdk_version from $rel"
   fi
-  log "Manifests in $manifests_dir:"
-  for d in "$manifests_dir"/*/; do [ "$(basename "$d")" = "workloadsets" ] || log "  $(basename "$d"): $(ls "$d" | tr '\n' ' ')"; done
+  log "Manifests in $dir/sdk-manifests:"
+  for b in $(bands_for "$band"); do
+    for d in "$dir/sdk-manifests/$b"/*/; do
+      [ ! -d "$d" ] || [ "$(basename "$d")" = "workloadsets" ] || log "  $b/$(basename "$d"): $(ls "$d" | tr '\n' ' ')"
+    done
+  done
   log "Workload commands look at the folder of the dotnet that runs them: use $dir/dotnet workload list (builds need nothing)."
   log "If a restore fails with NU1102 on packages of this SDK's version, list its feed in a NuGet.config next to the project: $DNCENG/dotnet$major/nuget/v3/index.json"
 }
