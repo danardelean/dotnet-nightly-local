@@ -270,10 +270,11 @@ remove_build() {
 # file this script wrote is replaced. Reads feeds from the caller.
 NUGET_CONFIG_MARK="Written by dotnet-nightly-local"
 nuget_config() { ls | grep -i -x 'nuget\.config' | head -1 || true; }
+xml_escape() { echo "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/"/\&quot;/g'; }
 write_nuget_config() {
-  local rel="$1" have f sources=""; have="$(nuget_config)"
+  local rel have f sources=""; rel="$(xml_escape "$1")"; have="$(nuget_config)"
   for f in "${feeds[@]}"; do sources="$sources
-    <add key=\"$(feed_name "$f")\" value=\"$f\" />"; done
+    <add key=\"$(xml_escape "$(feed_name "$f")")\" value=\"$(xml_escape "$f")\" />"; done
   if [ -n "$have" ] && ! grep -q -F -- "$NUGET_CONFIG_MARK" "$have"; then
     log "$have is yours and stays as it is. A restore with this SDK needs these in its <packageSources>:$sources"
     log "  and, to keep the packages of this build out of the machine's cache, in its <config>:"
@@ -282,7 +283,7 @@ write_nuget_config() {
   fi
   cat > "${have:-NuGet.config}" <<XML
 <?xml version="1.0" encoding="utf-8"?>
-<!-- $NUGET_CONFIG_MARK for the SDK in $rel: every run writes it again, the clean option removes it -->
+<!-- $NUGET_CONFIG_MARK: every run writes it again, the clean option removes it -->
 <configuration>
   <config>
     <add key="globalPackagesFolder" value="$rel/nuget-packages" />
@@ -291,7 +292,7 @@ write_nuget_config() {
   </packageSources>
 </configuration>
 XML
-  log "NuGet.config: ${#feeds[@]} feeds, packages in $rel/nuget-packages"
+  log "NuGet.config: ${#feeds[@]} feeds, packages in $1/nuget-packages"
 }
 
 # Highest version folder under DIR/<sub>
@@ -335,8 +336,9 @@ required_xcode() {
 }
 
 # --platform-fixes. The builds of a release branch have final version numbers, so each is on the feed of its commit: the
-# feeds of the newest commit of REPO that has the manifest of ID, on the release branch of the first of the SDK's bands
-# with one (release/11.0.1xx for 11.0.100); with XCODE, of the newest one made for it. Reads work from the caller.
+# version of the manifest of ID and then the feeds of the newest commit of REPO that has it, on the release branch of the
+# first of the SDK's bands with one (release/11.0.1xx for 11.0.100); with XCODE, of the newest one made for it. Reads work
+# from the caller.
 platform_feeds() {
   local repo="$1" id="$2" band="$3" xcode="$4" b branch text sha feed version other=""
   for b in $(bands_for "$band"); do
@@ -353,7 +355,7 @@ platform_feeds() {
         download_manifest "$feed" "$id.manifest-$b" "$version"
         [ "$(required_xcode "$work/data")" = "$xcode" ] || { other="$other ${version%.*}"; continue; }
       fi
-      commit_feeds "$repo" "$sha"
+      echo "$version"; commit_feeds "$repo" "$sha"
       return 0
     done
   done
@@ -361,7 +363,8 @@ platform_feeds() {
 
 # The feeds to search for manifests, into the caller's `feeds` array: nuget.org, and unless the SDK is a released final build
 # (default_feeds=released) dotnet<major> and the isolated feeds of the SDK's own commit, then --platform-fixes, --maui-branch and
-# --feeds. Reads band, major, commit, platform_fixes, maui_branch, extra_feeds, default_feeds from the caller.
+# --feeds. Reads band, major, commit, platform_fixes, maui_branch, extra_feeds, default_feeds from the caller, and sets its
+# apple_like: how the versions made for the installed Xcode start ("27.2."), with --platform-fixes.
 collect_feeds() {
   local f list xcode
   feeds=()
@@ -378,10 +381,12 @@ collect_feeds() {
   elif [ "$platform_fixes" = 1 ]; then
     xcode="$(installed_xcode)"
     list="$(platform_feeds dotnet/android microsoft.net.sdk.android "$band" "")" || exit 1
+    list="$(echo "$list" | tail -n +2)"
     [ -n "$list" ] || log "--platform-fixes: no build of dotnet/android for band $band"
     f="$(platform_feeds dotnet/macios microsoft.net.sdk.ios "$band" "$xcode")" || exit 1
     [ -n "$f" ] || log "--platform-fixes: no build of dotnet/macios for band $band${xcode:+ and Xcode $xcode}"
-    for f in $list $f; do add_feed "$f"; done
+    if [ -n "$f" ] && [ -n "$xcode" ]; then apple_like="$(echo "$f" | head -1)"; apple_like="${apple_like%.*}."; fi
+    for f in $list $(echo "$f" | tail -n +2); do add_feed "$f"; done
   fi
   case "$maui_branch" in
     none|auto) ;;
@@ -394,6 +399,15 @@ collect_feeds() {
   log "Feeds:"
   for f in "${feeds[@]}"; do log "  $f"; done
 }
+
+# The feed each manifest in the folder came from, DIR/manifest-feeds.txt, a "package version feed" per line. A later run may
+# keep a manifest that no feed it searches has (one of --platform-fixes): its packs are still on the feed noted here.
+# Both read dir from the caller.
+note_feed() {
+  local notes="$dir/manifest-feeds.txt"
+  { grep -v -F -- "$1 " "$notes" 2>/dev/null || true; echo "$1 $2 $3"; } > "$work/manifest-feeds" && mv "$work/manifest-feeds" "$notes"
+}
+noted_feed() { awk -v p="$1" -v v="$2" '$1 == p && $2 == v { print $3 }' "$dir/manifest-feeds.txt" 2>/dev/null | tail -1 || true; }
 
 # True when FEED has VERSION of package PKG
 has_package() { local all; all="$(versions "$1" "$2")" || exit 1; echo "$all" | grep -q -x -F -- "$3"; }
@@ -446,7 +460,8 @@ add_manifest_feeds() {
 # The newest build of manifest package PKG, as "version<TAB>feed" (empty when none), across the feeds given after HAVE, the
 # versions already in the folder (space-separated; "-" stands for their feed unless one of the feeds has them too).
 # Builds of the band's own prerelease lane come first: other lanes publish into the band too, and a preview build from
-# main can outrank the band's rc build by version alone. Reads work from the caller.
+# main can outrank the band's rc build by version alone. With apple_like, only the Apple builds for the installed Xcode
+# count, when there are any. Reads apple_like, work from the caller.
 select_manifest() {
   local pkg="$1" have="$2" f v list lane; shift 2
   : > "$work/candidates"
@@ -459,6 +474,12 @@ select_manifest() {
   if [ -n "$lane" ] && cut -f1 "$work/candidates" | grep -q -E -- "$lane"; then
     LANE="$lane" awk -F '\t' '$1 ~ ENVIRON["LANE"]' "$work/candidates" > "$work/candidates.lane" && mv "$work/candidates.lane" "$work/candidates"
   fi
+  case "$pkg" in microsoft.net.sdk.ios.*|microsoft.net.sdk.maccatalyst.*|microsoft.net.sdk.macos.*|microsoft.net.sdk.tvos.*)
+    if [ -n "${apple_like:-}" ]; then
+      awk -F '\t' -v like="$apple_like" 'index($1, like) == 1' "$work/candidates" > "$work/candidates.xcode"
+      [ ! -s "$work/candidates.xcode" ] || mv "$work/candidates.xcode" "$work/candidates"
+    fi ;;
+  esac
   pick_highest < "$work/candidates"
 }
 
@@ -490,15 +511,17 @@ download_manifest() {
 # KnownWorkloadManifests.txt (nuget.org's search does not return these packages, its flat index does; each id is then
 # probed on every feed and the absent ones are skipped). Reads feeds, band, major from the caller.
 discover_manifest_ids() {
-  local f n list
+  local f n list names=""
+  for f in "${feeds[@]}"; do
+    case "$f" in
+      "$DNCENG"/*)
+        list="$(get_text "$FEEDS_API/$(feed_name "$f")/packages?packageNameQuery=manifest-$band&api-version=7.1&\$top=500")" || exit 1
+        names="$names
+$(echo "$list" | tr -d '\r\n' | grep -o '"name": *"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/' || true)" ;;
+    esac
+  done
   {
-    for f in "${feeds[@]}"; do
-      case "$f" in
-        "$DNCENG"/*)
-          list="$(get_text "$FEEDS_API/$(feed_name "$f")/packages?packageNameQuery=manifest-$band&api-version=7.1&\$top=500")" || exit 1
-          echo "$list" | tr -d '\r\n' | grep -o '"name": *"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/' || true ;;
-      esac
-    done | tr '[:upper:]' '[:lower:]' | grep -E "\.manifest-$band\$" | grep -v '\.msi\.' | sed "s/\.manifest-$band\$//" || true
+    echo "$names" | tr '[:upper:]' '[:lower:]' | grep -E "\.manifest-$band\$" | grep -v '\.msi\.' | sed "s/\.manifest-$band\$//" || true
     for n in android ios maccatalyst macos tvos maui; do echo "microsoft.net.sdk.$n"; done
     for n in current $(seq 6 $((major - 1)) | sed 's/^/net/'); do
       echo "microsoft.net.workload.mono.toolchain.$n"; echo "microsoft.net.workload.emscripten.$n"
@@ -518,7 +541,7 @@ manifest_workloads() {
 # the version, the feeds as for an install. Reads channel, quality, version, maui_branch, extra_feeds, default_feeds, work
 # from main.
 show_workloads() {
-  local url build sdk_version commit band major feeds=() ids id chosen b best best_feed workloads found="" missing=""
+  local url build sdk_version commit band major apple_like="" feeds=() ids id chosen b best best_feed workloads found="" missing=""
   if [ -n "$version" ]; then url="$(version_url "$version")" || exit 1; else url="$(channel_url "$channel" "$quality")"; url="${url%/*}"; fi
   [ -n "$url" ] || die "no SDK archive behind ${version:-https://aka.ms/dotnet/$channel} (see --list-channels)"
   build="$(build_of "$url")" || exit 1
@@ -592,7 +615,7 @@ main() {
       log "Removed global.json (it pointed at $rel)"
     fi
     local config; config="$(nuget_config)"
-    if [ -n "$config" ] && grep -q -F -- "$NUGET_CONFIG_MARK for the SDK in $rel:" "$config"; then
+    if [ -n "$config" ] && grep -q -F -- "$NUGET_CONFIG_MARK" "$config" && grep -q -F -- "value=\"$(xml_escape "$rel")/nuget-packages\"" "$config"; then
       rm -f "$config"
       log "Removed $config (written for $rel)"
     fi
@@ -617,7 +640,7 @@ main() {
 
   # ---- 1. SDK ----------------------------------------------------------------------------------------------------------
   if [ "$skip_sdk" = 0 ]; then
-    local url build installed
+    local url build installed replaced="" into="$dir"
     if [ -n "$version" ]; then url="$(version_url "$version")" || exit 1; else url="$(channel_url "$channel" "$quality")"; url="${url%/*}"; fi
     [ -n "$url" ] || die "no SDK archive behind ${version:-https://aka.ms/dotnet/$channel} (see --list-channels)"
     if [ "$default_feeds" = 1 ] && is_released "$url"; then default_feeds=released; fi
@@ -625,15 +648,21 @@ main() {
     installed="$(head -1 "$dir/sdk/${build%%	*}/.version" 2>/dev/null | tr -d '\r' || true)"
     if [ -n "$build" ] && [ -n "$installed" ] && [ "$installed" != "${build#*	}" ]; then
       log "SDK ${build%%	*} in $dir is the build of commit $(echo "$installed" | cut -c1-8), today's is $(echo "${build#*	}" | cut -c1-8): replacing it"
-      remove_build "$dir" "${build%%	*}"
+      replaced="${build%%	*}"; into="$work/sdk"
     fi
     "${CURL[@]}" -f --retry 4 "$INSTALL_SCRIPT_URL" -o "$work/dotnet-install.sh"
     if [ -n "$version" ]; then
       # --version and --quality are mutually exclusive; dailies are served from ci.dot.net/public, one of the script's feeds
-      bash "$work/dotnet-install.sh" --version "$version" --install-dir "$dir" --no-path
+      bash "$work/dotnet-install.sh" --version "$version" --install-dir "$into" --no-path
     else
       # resolves https://aka.ms/dotnet/<channel>/<quality>/dotnet-sdk-<os>-<arch>.tar.gz
-      bash "$work/dotnet-install.sh" --channel "$channel" --quality "$quality" --install-dir "$dir" --no-path
+      bash "$work/dotnet-install.sh" --channel "$channel" --quality "$quality" --install-dir "$into" --no-path
+    fi
+    if [ -n "$replaced" ]; then
+      # the old build goes only now that the new one is here in full: a failed download leaves the folder as it was
+      [ -f "$into/sdk/$replaced/.version" ] || die "the new build of SDK $replaced did not arrive; $dir is unchanged"
+      remove_build "$dir" "$replaced"
+      cp -R "$into/." "$dir/" && rm -rf "${into:?}"
     fi
   fi
   [ -x "$dir/dotnet" ] || die "no dotnet in $dir"
@@ -650,7 +679,7 @@ main() {
   dotnet() { (cd "$run_dir" && DOTNET_ROOT="$dir" DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_GENERATE_ASPNET_CERTIFICATE=false "$dir/dotnet" "$@"); }
 
   # ---- 2. Feeds --------------------------------------------------------------------------------------------------------
-  local feeds=() f
+  local feeds=() f apple_like=""
   collect_feeds
 
   # ---- 3. Manifests of this band -----------------------------------------------------------------------------------------
@@ -698,7 +727,14 @@ main() {
       need="$(required_xcode "$target/$best")"; xcode="$(installed_xcode)"
       [ -z "$need" ] || [ -z "$xcode" ] || [ "$need" = "$xcode" ] || log "      ! made for Xcode $need, this Mac has $xcode: Apple builds will ask for that one"
     fi
-    [ "$best_feed" = - ] || add_manifest_feeds "$best_feed" "$id.manifest-$b" "$best" "$target/$best"
+    if [ "$best_feed" = - ] && [ "$default_feeds" != 0 ]; then
+      best_feed="$(noted_feed "$id.manifest-$b" "$best")"
+      if [ -z "$best_feed" ] || ! feed_exists "$best_feed"; then best_feed="-"; fi
+    fi
+    if [ "$best_feed" != - ]; then
+      note_feed "$id.manifest-$b" "$best" "$best_feed"
+      add_manifest_feeds "$best_feed" "$id.manifest-$b" "$best" "$target/$best"
+    fi
   done < "$ids"
   # manifest versions pinned by an earlier install would override the folders above; the SDK keeps that pin under
   # metadata/workloads/<ProcessArchitecture>/<band>/InstallState (Arm64, X64, ...), so glob over the architecture folder

@@ -137,6 +137,7 @@ $CiFeed = 'general-testing'   # where dotnet/maui's main branch publishes
 $HttpTimeout = 60
 $RetryDelay = 2
 $Released = $false
+$AppleLike = ''   # with -PlatformFixes, how the versions made for the installed Xcode start ("27.2.")
 
 function Write-Log([string]$Message) { Write-Host $Message }
 function Fail([string]$Message) { throw "error: $Message" }
@@ -258,25 +259,26 @@ function Update-CompatManifests([string]$InstallDir, [int]$Prev, [string]$Runtim
   }
 }
 
-# NuGet.config in the current directory, for restores with the SDK in REL (the folder as global.json names it). Only a
+# NuGet.config in the current directory, for restores with the SDK in FOLDER (the folder as global.json names it). Only a
 # file this script wrote is replaced.
 $NugetConfigMark = 'Written by dotnet-nightly-local'
 function Get-NugetConfig { Get-ChildItem -Path (Get-Location).Path -File -Force | Where-Object { $_.Name -eq 'nuget.config' } | Select-Object -First 1 }
-function Write-NugetConfig([string]$Rel, $FeedList) {
-  $have = Get-NugetConfig
-  $sources = @($FeedList | ForEach-Object { "    <add key=`"$(Get-FeedName $_)`" value=`"$_`" />" }) -join "`n"
+function ConvertTo-XmlText([string]$Text) { $Text.Replace('&', '&amp;').Replace('<', '&lt;').Replace('"', '&quot;') }
+function Write-NugetConfig([string]$Folder, $FeedList) {
+  $have = Get-NugetConfig; $rel = ConvertTo-XmlText $Folder
+  $sources = @($FeedList | ForEach-Object { "    <add key=`"$(ConvertTo-XmlText (Get-FeedName $_))`" value=`"$(ConvertTo-XmlText $_)`" />" }) -join "`n"
   if ($have -and -not ([string](Get-Content -Raw $have.FullName)).Contains($NugetConfigMark)) {
     Write-Log "$($have.Name) is yours and stays as it is. A restore with this SDK needs these in its <packageSources>:`n$sources"
     Write-Log "  and, to keep the packages of this build out of the machine's cache, in its <config>:"
-    Write-Log "    <add key=`"globalPackagesFolder`" value=`"$Rel/nuget-packages`" />"
+    Write-Log "    <add key=`"globalPackagesFolder`" value=`"$rel/nuget-packages`" />"
     return
   }
   $xml = @"
 <?xml version="1.0" encoding="utf-8"?>
-<!-- $NugetConfigMark for the SDK in ${Rel}: every run writes it again, the clean option removes it -->
+<!-- ${NugetConfigMark}: every run writes it again, the clean option removes it -->
 <configuration>
   <config>
-    <add key="globalPackagesFolder" value="$Rel/nuget-packages" />
+    <add key="globalPackagesFolder" value="$rel/nuget-packages" />
   </config>
   <packageSources>
 $sources
@@ -284,7 +286,7 @@ $sources
 </configuration>
 "@
   Set-Content -Path $(if ($have) { $have.FullName } else { Join-Path (Get-Location).Path 'NuGet.config' }) -Value $xml -Encoding utf8
-  Write-Log "NuGet.config: $($FeedList.Count) feeds, packages in $Rel/nuget-packages"
+  Write-Log "NuGet.config: $($FeedList.Count) feeds, packages in $Folder/nuget-packages"
 }
 
 # Highest version folder under PATH
@@ -410,8 +412,9 @@ function Get-RequiredXcode([string]$Folder) {
 }
 
 # -PlatformFixes. The builds of a release branch have final version numbers, so each is on the feed of its commit: the
-# feeds of the newest commit of REPO that has the manifest of ID, on the release branch of the first of the SDK's bands
-# with one (release/11.0.1xx for 11.0.100); with XCODE, of the newest one made for it.
+# version of the manifest of ID and the feeds of the newest commit of REPO that has it ({ Version; Feeds } or $null), on the
+# release branch of the first of the SDK's bands with one (release/11.0.1xx for 11.0.100); with XCODE, of the newest one
+# made for it.
 function Get-PlatformFeeds([string]$Repo, [string]$Id, [string]$Band, [string]$Xcode) {
   $other = @()
   foreach ($b in Get-BandsFor $Band) {
@@ -430,7 +433,7 @@ function Get-PlatformFeeds([string]$Repo, [string]$Id, [string]$Band, [string]$X
         try { $need = Get-RequiredXcode (Get-ManifestPackage $feed "$Id.manifest-$b" $found[-1] $temp) } finally { Remove-Item -Recurse -Force $temp }
         if ($need -ne $Xcode) { $other += $start; continue }
       }
-      return Get-CommitFeeds $Repo $sha
+      return [pscustomobject]@{ Version = $found[-1]; Feeds = @(Get-CommitFeeds $Repo $sha) }
     }
   }
 }
@@ -450,11 +453,12 @@ function Get-FeedList([int]$Major, [string]$Band, [string]$Commit) {
     Write-Log "-PlatformFixes: nothing to add, the builds of a prerelease band are all on dotnet$Major"
   } elseif ($PlatformFixes) {
     $xcode = Get-InstalledXcode
-    $android = @(Get-PlatformFeeds 'dotnet/android' 'microsoft.net.sdk.android' $Band '')
-    if ($android.Count -eq 0) { Write-Log "-PlatformFixes: no build of dotnet/android for band $Band" }
-    $macios = @(Get-PlatformFeeds 'dotnet/macios' 'microsoft.net.sdk.ios' $Band $xcode)
-    if ($macios.Count -eq 0) { Write-Log "-PlatformFixes: no build of dotnet/macios for band $Band$(if ($xcode) { " and Xcode $xcode" })" }
-    foreach ($f in $android + $macios) { Add-Feed $feedList $f }
+    $android = Get-PlatformFeeds 'dotnet/android' 'microsoft.net.sdk.android' $Band ''
+    if (-not $android) { Write-Log "-PlatformFixes: no build of dotnet/android for band $Band" }
+    $macios = Get-PlatformFeeds 'dotnet/macios' 'microsoft.net.sdk.ios' $Band $xcode
+    if ($macios -and $xcode) { $script:AppleLike = $macios.Version -replace '[^.]*$', '' }
+    if (-not $macios) { Write-Log "-PlatformFixes: no build of dotnet/macios for band $Band$(if ($xcode) { " and Xcode $xcode" })" }
+    foreach ($x in $android, $macios) { if ($x) { foreach ($f in $x.Feeds) { Add-Feed $feedList $f } } }
   }
   if ($MauiBranch -notin 'none', 'auto', '') {
     $found = @(Get-ConfigFeeds 'dotnet/maui' $MauiBranch "dotnet$Major|dotnet$Major-transport|darc-pub-.*")
@@ -466,6 +470,19 @@ function Get-FeedList([int]$Major, [string]$Band, [string]$Commit) {
   Write-Log 'Feeds:'
   foreach ($f in $feedList) { Write-Log "  $f" }
   return ,$feedList
+}
+
+# The feed each manifest in the folder came from, DIR/manifest-feeds.txt, a "package version feed" per line. A later run may
+# keep a manifest that no feed it searches has (one of -PlatformFixes): its packs are still on the feed noted here.
+function Set-NotedFeed([string]$InstallDir, [string]$Pkg, [string]$PackageVersion, [string]$Feed) {
+  $p = Join-Path $InstallDir 'manifest-feeds.txt'
+  $lines = @(if (Test-Path $p) { Get-Content $p | Where-Object { -not $_.StartsWith("$Pkg ") } }) + "$Pkg $PackageVersion $Feed"
+  Set-Content -Path $p -Value $lines -Encoding utf8
+}
+function Get-NotedFeed([string]$InstallDir, [string]$Pkg, [string]$PackageVersion) {
+  $p = Join-Path $InstallDir 'manifest-feeds.txt'
+  $line = @(if (Test-Path $p) { Get-Content $p | Where-Object { $_.StartsWith("$Pkg $PackageVersion ") } }) | Select-Object -Last 1
+  if ($line) { ($line -split ' ')[2] } else { '' }
 }
 
 # The packages behind the packs of a WorkloadManifest.json ({ Id; Version }, lowercase); of a pack with one package per
@@ -512,7 +529,7 @@ function Add-ManifestFeeds($FeedList, [string]$Feed, [string]$Pkg, [string]$Pack
 # The newest build of manifest package PKG ({ Version; Feed } or $null), across FEEDLIST and the versions already in the
 # folder, HAVE (with '-' for their feed, unless one of the feeds has them too). Builds of the band's own prerelease lane
 # come first: other lanes publish into the band too, and a preview build from main can outrank the band's rc build by
-# version alone.
+# version alone. With $AppleLike, only the Apple builds for the installed Xcode count, when there are any.
 function Select-ManifestVersion([string]$Pkg, $FeedList, [string[]]$Have = @()) {
   $candidates = @()
   foreach ($f in $FeedList) { foreach ($v in Get-PackageVersions $f $Pkg) { $candidates += [pscustomobject]@{ Version = [string]$v; Feed = $f } } }
@@ -521,6 +538,10 @@ function Select-ManifestVersion([string]$Pkg, $FeedList, [string[]]$Have = @()) 
   if ($lane) {
     $ofLane = @($candidates | Where-Object { $_.Version -match $lane })
     if ($ofLane.Count -gt 0) { $candidates = $ofLane }
+  }
+  if ($script:AppleLike -and $Pkg -match '^microsoft\.net\.sdk\.(ios|maccatalyst|macos|tvos)\.') {
+    $forXcode = @($candidates | Where-Object { $_.Version.StartsWith($script:AppleLike) })
+    if ($forXcode.Count -gt 0) { $candidates = $forXcode }
   }
   Select-Highest $candidates
 }
@@ -652,7 +673,6 @@ function Install-Sdk([string]$InstallDir, [string]$Work) {
   if ($installed -eq $build.Commit -or ($installed -eq '' -and (Test-Path (Join-Path $InstallDir "sdk/$sdkVersion")))) { Write-Log "SDK $sdkVersion is already installed."; return }
   if ($installed) {
     Write-Log "SDK $sdkVersion in $InstallDir is the build of commit $($installed.Substring(0, [Math]::Min(8, $installed.Length))), today's is $($build.Commit.Substring(0, 8)): replacing it"
-    Remove-Build $InstallDir $sdkVersion
   }
   $url = "$base/dotnet-sdk-$sdkVersion-$rid.$ext"
   Write-Log "Downloading SDK $sdkVersion ($rid) from $url"
@@ -664,6 +684,14 @@ function Install-Sdk([string]$InstallDir, [string]$Work) {
     if ($actual -ne $expected.ToUpperInvariant()) { Fail "checksum mismatch for $url" }
   } else { Write-Log "  (no .sha512 next to the archive: checksum not verified)" }
   if (-not (Get-Command tar -ErrorAction SilentlyContinue)) { Fail 'tar is required to extract the SDK archive' }
+  if ($installed) {
+    # the old build goes only now that the new one is here and unpacks: a failed download leaves the folder as it was
+    $trial = Join-Path $Work 'sdk'; New-Item -ItemType Directory -Force -Path $trial | Out-Null
+    & tar -xf $archive -C $trial
+    if ($LASTEXITCODE -ne 0 -or (Get-InstalledCommit $trial $sdkVersion) -ne $build.Commit) { Fail "the new build of SDK $sdkVersion did not arrive; $InstallDir is unchanged" }
+    Remove-Item -Recurse -Force $trial
+    Remove-Build $InstallDir $sdkVersion
+  }
   New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
   & tar -xf $archive -C $InstallDir
   if ($LASTEXITCODE -ne 0) { Fail "tar failed to extract $archive" }
@@ -689,7 +717,8 @@ function Invoke-Main {
       Write-Log "Removed global.json (it pointed at $rel)"
     }
     $config = Get-NugetConfig
-    if ($config -and ([string](Get-Content -Raw $config.FullName)).Contains("$NugetConfigMark for the SDK in ${rel}:")) {
+    $text = if ($config) { [string](Get-Content -Raw $config.FullName) } else { '' }
+    if ($text.Contains($NugetConfigMark) -and $text.Contains("value=`"$(ConvertTo-XmlText $rel)/nuget-packages`"")) {
       Remove-Item -Force $config.FullName
       Write-Log "Removed $($config.Name) (written for $rel)"
     }
@@ -775,7 +804,15 @@ function Invoke-Main {
         $need = Get-RequiredXcode (Join-Path $target $best.Version); $xcode = Get-InstalledXcode
         if ($need -and $xcode -and $need -ne $xcode) { Write-Log "      ! made for Xcode $need, this Mac has ${xcode}: Apple builds will ask for that one" }
       }
-      if ($best.Feed -ne '-') { Add-ManifestFeeds $feedList $best.Feed "$id.manifest-$($best.Band)" $best.Version (Join-Path $target $best.Version) }
+      $pkg = "$id.manifest-$($best.Band)"
+      if ($best.Feed -eq '-' -and -not $NoDefaultFeeds) {
+        $noted = Get-NotedFeed $dirAbs $pkg $best.Version
+        if ($noted -and (Test-Feed $noted)) { $best.Feed = $noted }
+      }
+      if ($best.Feed -ne '-') {
+        Set-NotedFeed $dirAbs $pkg $best.Version $best.Feed
+        Add-ManifestFeeds $feedList $best.Feed $pkg $best.Version (Join-Path $target $best.Version)
+      }
     }
     # manifest versions pinned by an earlier install would override the folders above; the SDK keeps that pin under
     # metadata/workloads/<ProcessArchitecture>/<band>/InstallState (Arm64, X64, ...), so glob over the architecture folder
