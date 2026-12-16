@@ -23,6 +23,9 @@
 #                             aspire ... (default: none, the SDK and the refreshed manifests only)
 #   -b, --maui-branch BRANCH  also search the feeds that the NuGet.config of this dotnet/maui branch lists (default: none;
 #                             the feeds normally follow from the builds themselves, see "How it works")
+#       --platform-fixes      iOS, Mac Catalyst, macOS, tvOS and Android from the newest builds of the release branches of
+#                             dotnet/macios and dotnet/android instead of the newest released ones; of the Apple builds,
+#                             the newest one made for the Xcode on this Mac
 #   -f, --feeds LIST          extra NuGet v3 feeds to search for manifests and packs, comma-separated
 #       --no-default-feeds    search only --feeds and --maui-branch: not the dotnet<major> feed, nuget.org, the isolated
 #                             feeds of the builds' own commits, nor the CI feed
@@ -72,6 +75,7 @@ DNCENG="https://pkgs.dev.azure.com/dnceng/public/_packaging"
 BUILDS_TABLE_URL="https://raw.githubusercontent.com/dotnet/dotnet/main/docs/builds-table.md"
 AKAMS_CHANNELS_URL="https://raw.githubusercontent.com/dotnet/arcade/main/src/Microsoft.DotNet.Build.Tasks.Feed/src/model/PublishingConstants.cs"
 FEEDS_API="https://feeds.dev.azure.com/dnceng/public/_apis/packaging/feeds"
+GITHUB_API="https://api.github.com"
 RAW_GITHUB="https://raw.githubusercontent.com"
 SDK_HOSTS=(https://builds.dotnet.microsoft.com/dotnet https://ci.dot.net/public)
 CI_FEED="general-testing"   # where dotnet/maui's main branch publishes
@@ -319,11 +323,43 @@ package_source() {
     | sed -n -E 's#.*url="https://github\.com/([^"]*)".*commit="([0-9a-f]+)".*#\1	\2#p; s#.*commit="([0-9a-f]+)".*url="https://github\.com/([^"]*)".*#\2	\1#p' | sed 's/\.git	/	/' || true
 }
 
+# The Xcode this Mac builds with, "major.minor" (nothing without one), and the one the manifest in FOLDER is made for
+installed_xcode() { xcodebuild -version 2>/dev/null | sed -n 's/^Xcode \([0-9]*\.[0-9]*\).*/\1/p' || true; }
+required_xcode() {
+  perl -MJSON::PP -0777 -ne 'my $d = eval { decode_json($_) } or exit 0;
+    for my $w (values %$d) { if (ref $w eq "HASH" && $w->{xcode}) { print $1 if $w->{xcode}{recommendedVersion} =~ /^(\d+\.\d+)/; last } }' "$1/WorkloadDependencies.json" 2>/dev/null || true
+}
+
+# --platform-fixes. The builds of a release branch have final version numbers, so each is on the feed of its commit: the
+# feeds of the newest commit of REPO that has the manifest of ID, on the release branch of the first of the SDK's bands
+# with one (release/11.0.1xx for 11.0.100); with XCODE, of the newest one made for it. Reads work from the caller.
+platform_feeds() {
+  local repo="$1" id="$2" band="$3" xcode="$4" b branch text sha feed version other=""
+  for b in $(bands_for "$band"); do
+    branch="release/${b%00}xx"
+    text="$(get_text "$GITHUB_API/repos/$repo/commits?sha=$branch&per_page=100")" || exit 1
+    for sha in $(echo "$text" | perl -MJSON::PP -0777 -ne 'my $d = eval { decode_json($_) } or exit 0; print "$_->{sha}\n" for @$d'); do
+      feed="$(feed_url "darc-pub-$(echo "$repo" | tr / -)-$(echo "$sha" | cut -c1-8)")"
+      version="$(versions "$feed" "$id.manifest-$b")" || exit 1
+      version="$(echo "$version" | tail -1)"
+      [ -n "$version" ] || continue
+      if [ -n "$xcode" ]; then
+        # builds that start alike (27.3.*) are made for the same Xcode: one look is enough
+        case " $other " in *" ${version%.*} "*) continue ;; esac
+        download_manifest "$feed" "$id.manifest-$b" "$version"
+        [ "$(required_xcode "$work/data")" = "$xcode" ] || { other="$other ${version%.*}"; continue; }
+      fi
+      commit_feeds "$repo" "$sha"
+      return 0
+    done
+  done
+}
+
 # The feeds to search for manifests, into the caller's `feeds` array: dotnet<major> and nuget.org (a released preview or
-# RC has its manifests there), the isolated feeds of the SDK's own commit, then --maui-branch and --feeds. Reads major,
-# commit, maui_branch, extra_feeds, default_feeds from the caller.
+# RC has its manifests there), the isolated feeds of the SDK's own commit, then --platform-fixes, --maui-branch and
+# --feeds. Reads band, major, commit, platform_fixes, maui_branch, extra_feeds, default_feeds from the caller.
 collect_feeds() {
-  local f list
+  local f list xcode
   feeds=()
   if [ "$default_feeds" = 1 ]; then
     add_feed "$NUGET_ORG"   # first: of a version several feeds have, the public copy is taken
@@ -332,6 +368,16 @@ collect_feeds() {
       list="$(commit_feeds dotnet/dotnet "$commit")" || exit 1
       for f in $list; do add_feed "$f"; done
     fi
+  fi
+  if [ "$platform_fixes" = 1 ] && [ -n "$(label_of "$band")" ]; then
+    log "--platform-fixes: nothing to add, the builds of a prerelease band are all on dotnet$major"
+  elif [ "$platform_fixes" = 1 ]; then
+    xcode="$(installed_xcode)"
+    list="$(platform_feeds dotnet/android microsoft.net.sdk.android "$band" "")" || exit 1
+    [ -n "$list" ] || log "--platform-fixes: no build of dotnet/android for band $band"
+    f="$(platform_feeds dotnet/macios microsoft.net.sdk.ios "$band" "$xcode")" || exit 1
+    [ -n "$f" ] || log "--platform-fixes: no build of dotnet/macios for band $band${xcode:+ and Xcode $xcode}"
+    for f in $list $f; do add_feed "$f"; done
   fi
   case "$maui_branch" in
     none|auto) ;;
@@ -500,7 +546,7 @@ show_workloads() {
 
 main() {
   local dir="./.dotnet" channel="" quality="daily" version="" workloads="" maui_branch="none"
-  local extra_feeds="" default_feeds=1 compat_runtime="" global_json=1 nuget_config=1 skip_sdk=0 manifests_only=0 prune=0 clean=0 list_workloads=0
+  local extra_feeds="" default_feeds=1 compat_runtime="" platform_fixes=0 global_json=1 nuget_config=1 skip_sdk=0 manifests_only=0 prune=0 clean=0 list_workloads=0
   while [ $# -gt 0 ]; do
     case "$1" in
       -d|--dir) dir="$2"; shift 2 ;;
@@ -509,6 +555,7 @@ main() {
       -v|--version) version="$2"; shift 2 ;;
       -w|--workloads) workloads="$2"; shift 2 ;;
       -b|--maui-branch) maui_branch="$2"; shift 2 ;;
+      --platform-fixes) platform_fixes=1; shift ;;
       -f|--feeds) extra_feeds="$2"; shift 2 ;;
       --no-default-feeds) default_feeds=0; shift ;;
       --compat-runtime) compat_runtime="$2"; shift 2 ;;
@@ -610,7 +657,7 @@ main() {
     ls -d "$dir"/sdk-manifests/*/*/ | xargs -n1 basename | grep -v '^workloadsets$' | sort -u > "$ids"
   fi
   log "Manifests ($band):"
-  local id b v chosen best best_feed have target d manifests_changed=0
+  local id b v chosen best best_feed have target d need xcode manifests_changed=0
   while IFS= read -r id || [ -n "$id" ]; do
     id="$(echo "$id" | tr -d '\r' | tr '[:upper:]' '[:lower:]')"
     [ -z "$id" ] && continue
@@ -641,6 +688,10 @@ main() {
     for d in "$target"/*/; do
       [ "$(basename "$d")" = "$best" ] || { rm -rf "${d:?}"; manifests_changed=1; }
     done
+    if [ "$id" = microsoft.net.sdk.ios ]; then
+      need="$(required_xcode "$target/$best")"; xcode="$(installed_xcode)"
+      [ -z "$need" ] || [ -z "$xcode" ] || [ "$need" = "$xcode" ] || log "      ! made for Xcode $need, this Mac has $xcode: Apple builds will ask for that one"
+    fi
     [ "$best_feed" = - ] || add_manifest_feeds "$best_feed" "$id.manifest-$b" "$best" "$target/$best"
   done < "$ids"
   # manifest versions pinned by an earlier install would override the folders above; the SDK keeps that pin under

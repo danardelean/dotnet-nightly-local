@@ -276,7 +276,7 @@ function Package([string]$Feed, [string]$Id, [string]$PackageVersion) {
   Put "$(PackageDir $Feed $Id)/index.json" (@{ versions = $versions } | ConvertTo-Json)
 }
 # a manifest package, with the repository and commit of its .nuspec and its packs ("Id/Version")
-function Manifest([string]$Feed, [string]$Id, [string]$Band, [string]$PackageVersion, [string]$WorkloadIds, [string]$Repo, [string]$Sha, [string[]]$Packs) {
+function Manifest([string]$Feed, [string]$Id, [string]$Band, [string]$PackageVersion, [string]$WorkloadIds, [string]$Repo, [string]$Sha, [string[]]$Packs, [string]$Xcode) {
   $pkg = "$Id.manifest-$Band"; Package $Feed $pkg $PackageVersion
   $d = "$(PackageDir $Feed $pkg)/$PackageVersion"
   $source = if ($Repo) { "<repository type=`"git`" url=`"https://github.com/$Repo`" branch=`"b`" commit=`"$Sha`" />" } else { '' }
@@ -287,6 +287,9 @@ function Manifest([string]$Feed, [string]$Id, [string]$Band, [string]$PackageVer
   $workloadsJson = [ordered]@{}; foreach ($w in $WorkloadIds -split ' ') { $workloadsJson[$w] = @{} }
   $content = Join-Path $srv 'pkg/data'; New-Item -ItemType Directory -Force -Path $content | Out-Null
   Set-Content -Path (Join-Path $content 'WorkloadManifest.json') -Value (@{ version = $PackageVersion; workloads = $workloadsJson; packs = $packsJson } | ConvertTo-Json -Depth 5)
+  $dependencies = Join-Path $content 'WorkloadDependencies.json'
+  if ($Xcode) { Set-Content -Path $dependencies -Value (@{ $Id = @{ workload = @{ version = $PackageVersion }; xcode = [ordered]@{ version = "[$Xcode,)"; recommendedVersion = $Xcode } } } | ConvertTo-Json -Depth 5) }
+  elseif (Test-Path $dependencies) { Remove-Item $dependencies }
   $nupkg = Join-Path $www "$d/$pkg.$PackageVersion.nupkg"
   [IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $srv 'pkg'), $nupkg)
 }
@@ -313,8 +316,9 @@ function LocalRun([string]$WorkingDirectory, [hashtable]$Options) {
   $assign = @($Options.GetEnumerator() | ForEach-Object { $v = if ($_.Value -is [bool]) { '$' + $_.Value } else { "'" + $_.Value + "'" }; '$' + $_.Key + ' = ' + $v }) -join "`n"
   Set-Content -Path $wrapper -Value @"
 . '$Script' -DefineOnly
-`$Dnceng = '$W/dnceng'; `$NugetOrg = '$W/nuget.org/index.json'; `$NugetOrgFlat = '$W/nuget.org'; `$RawGithub = '$W/raw'; `$SdkHosts = @('$W/released', '$W/daily'); `$RetryDelay = 0
+`$Dnceng = '$W/dnceng'; `$NugetOrg = '$W/nuget.org/index.json'; `$NugetOrgFlat = '$W/nuget.org'; `$RawGithub = '$W/raw'; `$GithubApi = '$W/api'; `$SdkHosts = @('$W/released', '$W/daily'); `$RetryDelay = 0
 $assign
+function Get-InstalledXcode { '27.2' }
 try { Invoke-Main } catch { Write-Host `$_; exit 1 }
 "@
   $out = New-TemporaryFile
@@ -427,6 +431,35 @@ Check 'the older band''s maui is left alone' '11.0.0-rc.1.9' (Folders "$d/sdk-ma
 Manifest 'general-testing' "$sdk.maui" '12.0.100-alpha.1' '12.0.0-ci.main.2' 'maui'
 $r = LocalRun $p @{ SkipSdk = $true; Workloads = 'maui' }
 Check 'a newer CI build replaces the one in the folder' '12.0.0-ci.main.2' (Folders "$d/sdk-manifests/12.0.100-alpha.1/$sdk.maui")
+
+Write-Host '== -PlatformFixes: the newest builds of the release branches, for the Xcode there is'
+function Sha([string]$Digit) { $Digit * 40 }
+function Commits([string]$Repo, [string[]]$Digits) { Put "api/repos/$Repo/commits" (ConvertTo-Json -Depth 5 @($Digits | ForEach-Object { @{ sha = (Sha $_); parents = @(@{ sha = 'f' * 40 }) } })) }
+Commits 'dotnet/macios' @('1', '2', '3', '4', '5'); Commits 'dotnet/android' @('6', '7')
+foreach ($f in 'macios-22222222', 'macios-33333333', 'macios-44444444', 'macios-55555555', 'android-66666666', 'android-77777777') { Put "dnceng/darc-pub-dotnet-$f/nuget/v3/index.json" '{}' }
+Manifest 'darc-pub-dotnet-macios-22222222' "$sdk.ios" '11.0.100' '27.3.9' 'ios' 'dotnet/macios' (Sha '2') $null '27.3'
+Manifest 'darc-pub-dotnet-macios-33333333' "$sdk.ios" '11.0.100' '27.3.8' 'ios' 'dotnet/macios' (Sha '3') $null '27.3'
+Manifest 'darc-pub-dotnet-macios-44444444' "$sdk.ios" '11.0.100' '27.2.60' 'ios' 'dotnet/macios' (Sha '4') $null '27.2'
+Manifest 'darc-pub-dotnet-macios-55555555' "$sdk.ios" '11.0.100' '27.2.55' 'ios' 'dotnet/macios' (Sha '5') $null '27.2'
+Manifest 'darc-pub-dotnet-android-66666666' "$sdk.android" '11.0.100' '37.2.99' 'android' 'dotnet/android' (Sha '6')
+Manifest 'darc-pub-dotnet-android-77777777' "$sdk.android" '11.0.100' '37.2.98' 'android' 'dotnet/android' (Sha '7')
+$p = New-Project 'fixes'; $d = Join-Path $p '.dotnet'; $m = Join-Path $d 'sdk-manifests/11.0.100'
+New-FakeSdk $d '11.0.102' $A '11.0.2'; Add-Bundled $d '11.0.100' $mono '11.0.102' 'wasm-tools'
+$r = LocalRun $p @{ SkipSdk = $true; Workloads = 'ios' }
+Check 'without it: the released ones' '27.2.40 37.2.65' "$(Folders "$m/$sdk.ios") $(Folders "$m/$sdk.android")"
+$r = LocalRun $p @{ SkipSdk = $true; PlatformFixes = $true; Workloads = 'ios' }
+Check 'exit code' '0' $r.ExitCode
+Check 'ios: the newest for Xcode 27.2, past the ones for 27.3' '27.2.60' (Folders "$m/$sdk.ios")
+Check 'android: the newest' '37.2.99' (Folders "$m/$sdk.android")
+Check 'sources: the feeds of those two commits' 'nuget.org dotnet11 darc-pub-dotnet-dotnet-aaaaaaaa darc-pub-dotnet-dotnet-aaaaaaaa-1 darc-pub-dotnet-android-66666666 darc-pub-dotnet-macios-44444444 darc-pub-dotnet-macios-cccccccc' (Sources)
+$r = LocalRun $p @{ SkipSdk = $true; Workloads = 'ios' }
+Check 'a later run without it keeps them' '27.2.60 37.2.99' "$(Folders "$m/$sdk.ios") $(Folders "$m/$sdk.android")"
+Check 'no Xcode note when they match' '0' (CountMatching $r.Lines 'made for Xcode')
+Manifest 'nuget.org' "$sdk.ios" '11.0.100' '27.3.20' 'ios' '' '' $null '27.3'
+$r = LocalRun $p @{ SkipSdk = $true; Workloads = 'ios' }
+Check 'an ios for another Xcode: said so' '1' (CountMatching $r.Lines '! made for Xcode 27\.3, this Mac has 27\.2')
+$r = LocalRun (Join-Path $srv 'alpha') @{ SkipSdk = $true; PlatformFixes = $true; Workloads = 'ios' }
+Check 'prerelease band: nothing to add' '1' (CountMatching $r.Lines 'PlatformFixes: nothing to add')
 
 Write-Host '== the same SDK version built again'
 $p = New-Project 'rebuild'; $d = Join-Path $p '.dotnet'
