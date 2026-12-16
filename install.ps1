@@ -264,6 +264,8 @@ function Update-CompatManifests([string]$InstallDir, [int]$Prev, [string]$Runtim
 $NugetConfigMark = 'Written by dotnet-nightly-local'
 function Get-NugetConfig { Get-ChildItem -Path (Get-Location).Path -File -Force | Where-Object { $_.Name -eq 'nuget.config' } | Select-Object -First 1 }
 function ConvertTo-XmlText([string]$Text) { $Text.Replace('&', '&amp;').Replace('<', '&lt;').Replace('"', '&quot;') }
+# A string as JSON string content: backslash, quote and control characters escaped (a folder name can hold any of them)
+function ConvertTo-JsonText([string]$Text) { $j = ConvertTo-Json -InputObject $Text -Compress; $j.Substring(1, $j.Length - 2) }
 function Write-NugetConfig([string]$Folder, $FeedList) {
   $have = Get-NugetConfig; $rel = ConvertTo-XmlText $Folder
   $sources = @($FeedList | ForEach-Object { "    <add key=`"$(ConvertTo-XmlText (Get-FeedName $_))`" value=`"$(ConvertTo-XmlText $_)`" />" }) -join "`n"
@@ -712,9 +714,9 @@ function Invoke-Main {
     $cwd = (Get-Location).Path
     $rel = $dirAbs
     if ($dirAbs.StartsWith($cwd + [IO.Path]::DirectorySeparatorChar)) { $rel = $dirAbs.Substring($cwd.Length + 1) }
-    $rel = $rel -replace '\\', '/'
+    if ($IsWindows) { $rel = $rel -replace '\\', '/' }
     $globalJson = Join-Path $cwd 'global.json'
-    if ((Test-Path $globalJson) -and ([string](Get-Content -Raw $globalJson)).Contains("`"$rel`"")) {
+    if ((Test-Path $globalJson) -and ([string](Get-Content -Raw $globalJson)).Contains("`"$(ConvertTo-JsonText $rel)`"")) {
       Remove-Item -Force $globalJson
       Write-Log "Removed global.json (it pointed at $rel)"
     }
@@ -886,13 +888,15 @@ function Invoke-Main {
       $cwd = (Get-Location).Path
       $rel = $dirAbs
       if ($dirAbs.StartsWith($cwd + [IO.Path]::DirectorySeparatorChar)) { $rel = $dirAbs.Substring($cwd.Length + 1) }
-      $rel = $rel -replace '\\', '/'
+      # Windows separators as / (global.json accepts both); elsewhere a backslash is part of a folder name
+      if ($IsWindows) { $rel = $rel -replace '\\', '/' }
+      $relJson = ConvertTo-JsonText $rel; $sdkJson = ConvertTo-JsonText $sdkVersion
       $json = @"
 {
   "sdk": {
-    "version": "$sdkVersion",
-    "paths": [ "$rel", "`$host`$" ],
-    "errorMessage": "The .NET SDK $sdkVersion was not found in ${rel}: run the install script again."
+    "version": "$sdkJson",
+    "paths": [ "$relJson", "`$host`$" ],
+    "errorMessage": "The .NET SDK $sdkJson was not found in ${relJson}: run the install script again."
   }
 }
 "@

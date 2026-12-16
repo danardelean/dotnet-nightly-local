@@ -213,6 +213,29 @@ Check 'exit code'            '0' $run3.ExitCode
 Check 'compat override applied' '1' (CountMatching $run3.Lines '-> 10\.0\.5')
 Check 'global.json absolute path' ('"paths": [ "' + ($other -replace '\\', '/') + '", "$host$" ],') (@(Get-Content (Join-Path $root 'global.json') | Where-Object { $_ -match 'paths' } | ForEach-Object { $_.Trim() }) -join '')
 Remove-Item -Recurse -Force $other
+Check 'ConvertTo-JsonText: backslash, quote, tab' 'a\\b\"c\td' (ConvertTo-JsonText "a\b`"c`td")
+if (-not $IsWindows) {
+  # a quote is legal in folder names on macOS and Linux (PowerShell reads a backslash there as a separator)
+  $oddParent = Join-Path ([IO.Path]::GetTempPath()) ("nightly-odd-" + [Guid]::NewGuid().ToString('N'))
+  $odd = Join-Path (New-Item -ItemType Directory -Force -Path $oddParent).FullName 'we"ird dir'
+  New-Item -ItemType Directory -Force -Path (Join-Path $odd "sdk/$SDKV") | Out-Null
+  Copy-Item $fakeDotnet (Join-Path $odd (Split-Path $fakeDotnet -Leaf))
+  Set-Content -LiteralPath (Join-Path $odd "sdk/$SDKV/KnownWorkloadManifests.txt") -Value 'Microsoft.NET.Workload.Mono.ToolChain.net10'
+  # called as a native command: Start-Process (Run) joins its arguments into one string and breaks the embedded quote
+  Push-Location $root
+  $null = & $pwsh -NoProfile -NonInteractive -File $Script -SkipSdk -Dir $odd -NoDefaultFeeds -MauiBranch none -Feeds $nuget -ManifestsOnly 2>&1
+  $code = $LASTEXITCODE
+  Pop-Location
+  Check 'quote in -Dir: exit code' '0' $code
+  $parsed = try { (Get-Content -Raw (Join-Path $root 'global.json') | ConvertFrom-Json).sdk.paths[0] } catch { "invalid JSON: $_" }
+  Check 'quote in -Dir: global.json is valid JSON naming the folder' $odd $parsed
+  Push-Location $root
+  $null = & $pwsh -NoProfile -NonInteractive -File $Script -Clean -Dir $odd 2>&1
+  $code = $LASTEXITCODE
+  Pop-Location
+  Check 'quote in -Dir: -Clean removes its global.json' '0 False' "$code $(Test-Path (Join-Path $root 'global.json'))"
+  Remove-Item -Recurse -Force -LiteralPath $oddParent
+}
 
 Write-Host '== -ListWorkloads (manifests discovered on nuget.org, RC1 band, no SDK download)'
 $wm = Join-Path ([IO.Path]::GetTempPath()) ("nightly-wm-" + [Guid]::NewGuid().ToString('N'))
