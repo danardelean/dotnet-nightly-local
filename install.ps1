@@ -58,6 +58,9 @@ Workloads to install, comma-separated: maui, ios, android, maui-android, maui-wi
 .PARAMETER MauiBranch
 Also search the feeds that the NuGet.config of this dotnet/maui branch lists (default: none; the feeds normally follow
 from the builds themselves, see "How it works").
+.PARAMETER PlatformFixes
+iOS, Mac Catalyst, macOS, tvOS and Android from the newest builds of the release branches of dotnet/macios and
+dotnet/android instead of the newest released ones; of the Apple builds, on a Mac, the newest one made for its Xcode.
 .PARAMETER Feeds
 Extra NuGet v3 feeds to search for manifests and packs, comma-separated.
 .PARAMETER NoDefaultFeeds
@@ -99,6 +102,7 @@ param(
   [string]$Version = '',
   [string]$Workloads = '',
   [string]$MauiBranch = 'none',
+  [switch]$PlatformFixes,
   [string]$Feeds = '',
   [switch]$NoDefaultFeeds,
   [string]$CompatRuntime = '',
@@ -124,6 +128,7 @@ $Dnceng = 'https://pkgs.dev.azure.com/dnceng/public/_packaging'
 $BuildsTableUrl = 'https://raw.githubusercontent.com/dotnet/dotnet/main/docs/builds-table.md'
 $AkamsChannelsUrl = 'https://raw.githubusercontent.com/dotnet/arcade/main/src/Microsoft.DotNet.Build.Tasks.Feed/src/model/PublishingConstants.cs'
 $FeedsApi = 'https://feeds.dev.azure.com/dnceng/public/_apis/packaging/feeds'
+$GithubApi = 'https://api.github.com'
 $RawGithub = 'https://raw.githubusercontent.com'
 $SdkHosts = @('https://builds.dotnet.microsoft.com/dotnet', 'https://ci.dot.net/public')
 $CiFeed = 'general-testing'   # where dotnet/maui's main branch publishes
@@ -389,14 +394,60 @@ function Get-PackageSource([string]$Feed, [string]$PackageId, [string]$PackageVe
 }
 function Add-Feed($FeedList, [string]$Feed) { if ($Feed -and -not $FeedList.Contains($Feed)) { $FeedList.Add($Feed) } }
 
+# The Xcode this Mac builds with, "major.minor" ('' without one), and the one the manifest in FOLDER is made for
+function Get-InstalledXcode {
+  if (-not (Get-Command xcodebuild -ErrorAction SilentlyContinue)) { return '' }
+  if ("$(& xcodebuild -version 2>$null)" -match 'Xcode (\d+\.\d+)') { $Matches[1] } else { '' }
+}
+function Get-RequiredXcode([string]$Folder) {
+  $p = Join-Path $Folder 'WorkloadDependencies.json'
+  if ((Test-Path $p) -and (Get-Content -Raw $p) -match '(?s)"xcode"\s*:\s*\{[^}]*"recommendedVersion"\s*:\s*"(\d+\.\d+)') { $Matches[1] } else { '' }
+}
+
+# -PlatformFixes. The builds of a release branch have final version numbers, so each is on the feed of its commit: the
+# feeds of the newest commit of REPO that has the manifest of ID, on the release branch of the first of the SDK's bands
+# with one (release/11.0.1xx for 11.0.100); with XCODE, of the newest one made for it.
+function Get-PlatformFeeds([string]$Repo, [string]$Id, [string]$Band, [string]$Xcode) {
+  $other = @()
+  foreach ($b in Get-BandsFor $Band) {
+    $text = Get-Text "$GithubApi/repos/$Repo/commits?sha=release/$($b -replace '00$', 'xx')&per_page=100"
+    if (-not $text) { continue }
+    foreach ($sha in @($text | ConvertFrom-Json | ForEach-Object sha)) {
+      $feed = Get-FeedUrl "darc-pub-$($Repo -replace '/', '-')-$($sha.Substring(0, 8))"
+      $found = @(Get-PackageVersions $feed "$Id.manifest-$b")
+      if ($found.Count -eq 0) { continue }
+      $start = $found[-1] -replace '\.[^.]*$', ''
+      if ($Xcode) {
+        # builds that start alike (27.3.*) are made for the same Xcode: one look is enough
+        if ($other -contains $start) { continue }
+        $temp = Join-Path ([IO.Path]::GetTempPath()) ("dotnet-nightly-" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $temp | Out-Null
+        try { $need = Get-RequiredXcode (Get-ManifestPackage $feed "$Id.manifest-$b" $found[-1] $temp) } finally { Remove-Item -Recurse -Force $temp }
+        if ($need -ne $Xcode) { $other += $start; continue }
+      }
+      return Get-CommitFeeds $Repo $sha
+    }
+  }
+}
+
 # The feeds to search for manifests: dotnet<major> and nuget.org (a released preview or RC has its manifests there), the
-# isolated feeds of the SDK's own commit, then -MauiBranch and -Feeds. Logs them.
-function Get-FeedList([int]$Major, [string]$Commit) {
+# isolated feeds of the SDK's own commit, then -PlatformFixes, -MauiBranch and -Feeds. Logs them.
+function Get-FeedList([int]$Major, [string]$Band, [string]$Commit) {
   $feedList = [System.Collections.Generic.List[string]]::new()
   if (-not $NoDefaultFeeds) {
     Add-Feed $feedList $NugetOrg   # first: of a version several feeds have, the public copy is taken
     $f = Get-FeedUrl "dotnet$Major"; if (Test-Feed $f) { Add-Feed $feedList $f }
     if ($Commit) { foreach ($f in Get-CommitFeeds 'dotnet/dotnet' $Commit) { Add-Feed $feedList $f } }
+  }
+  if ($PlatformFixes -and (Get-Label $Band)) {
+    Write-Log "-PlatformFixes: nothing to add, the builds of a prerelease band are all on dotnet$Major"
+  } elseif ($PlatformFixes) {
+    $xcode = Get-InstalledXcode
+    $android = @(Get-PlatformFeeds 'dotnet/android' 'microsoft.net.sdk.android' $Band '')
+    if ($android.Count -eq 0) { Write-Log "-PlatformFixes: no build of dotnet/android for band $Band" }
+    $macios = @(Get-PlatformFeeds 'dotnet/macios' 'microsoft.net.sdk.ios' $Band $xcode)
+    if ($macios.Count -eq 0) { Write-Log "-PlatformFixes: no build of dotnet/macios for band $Band$(if ($xcode) { " and Xcode $xcode" })" }
+    foreach ($f in $android + $macios) { Add-Feed $feedList $f }
   }
   if ($MauiBranch -notin 'none', 'auto', '') {
     $found = @(Get-ConfigFeeds 'dotnet/maui' $MauiBranch "dotnet$Major|dotnet$Major-transport|darc-pub-.*")
@@ -529,7 +580,7 @@ function Show-Workloads {
   if (-not $build) { Fail "no build information in $url" }
   $band = Get-Band $build.Version; $major = Get-Major $build.Version
   Write-Log "SDK $($build.Version) (band $band)$(if ($Channel) { ", channel $Channel" })"
-  $feedList = Get-FeedList $major $build.Commit
+  $feedList = Get-FeedList $major $band $build.Commit
   Write-Log "Manifests ($band) and the workloads each defines:"
   $work = Join-Path ([IO.Path]::GetTempPath()) ("dotnet-nightly-" + [Guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Force -Path $work | Out-Null
@@ -667,7 +718,7 @@ function Invoke-Main {
     }
 
     # ---- 2. Feeds ----------------------------------------------------------------------------------------------------
-    $feedList = Get-FeedList $major (Get-InstalledCommit $dirAbs $sdkVersion)
+    $feedList = Get-FeedList $major $band (Get-InstalledCommit $dirAbs $sdkVersion)
 
     # ---- 3. Manifests of this band -----------------------------------------------------------------------------------
     $manifestsChanged = $false
@@ -712,6 +763,10 @@ function Invoke-Main {
       # the resolver takes the highest version folder, so the chosen one must be the only one
       foreach ($d in Get-ChildItem $target -Directory) {
         if ($d.Name -ne $best.Version) { Remove-Item -Recurse -Force $d.FullName; $manifestsChanged = $true }
+      }
+      if ($id -eq 'microsoft.net.sdk.ios') {
+        $need = Get-RequiredXcode (Join-Path $target $best.Version); $xcode = Get-InstalledXcode
+        if ($need -and $xcode -and $need -ne $xcode) { Write-Log "      ! made for Xcode $need, this Mac has ${xcode}: Apple builds will ask for that one" }
       }
       if ($best.Feed -ne '-') { Add-ManifestFeeds $feedList $best.Feed "$id.manifest-$($best.Band)" $best.Version (Join-Path $target $best.Version) }
     }

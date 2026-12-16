@@ -224,7 +224,7 @@ for _ in $(seq 50); do [ -f "$srv/port" ] && break; sleep 0.1; done
 W="http://127.0.0.1:$(cat "$srv/port")"
 feed() { mkdir -p "$srv/www/dnceng/$1/nuget/v3" && echo '{}' > "$srv/www/dnceng/$1/nuget/v3/index.json"; }
 cat > "$srv/manifest.py" <<'PY'
-# manifest.py WWW FEED ID BAND VERSION "WORKLOADS" [REPO SHA "PACK/VERSION ..."]: a manifest package on FEED (nuget.org or
+# manifest.py WWW FEED ID BAND VERSION "WORKLOADS" [REPO SHA "PACK/VERSION ..." XCODE]: a manifest package on FEED (nuget.org or
 # a dnceng name); manifest.py WWW FEED ID VERSION: only the index entry of another package
 import json, os, sys, zipfile
 www, feed, ident = sys.argv[1:4]
@@ -236,13 +236,14 @@ versions = json.load(open(index))["versions"] if os.path.exists(index) else []
 with open(index, "w") as f: json.dump({"versions": versions + [version]}, f)
 if len(sys.argv) == 5: sys.exit()
 workloads = sys.argv[6]
-repo, sha, packs = (sys.argv[7:10] + ["", "", ""])[:3]
+repo, sha, packs, xcode = (sys.argv[7:11] + [""] * 4)[:4]
 packs = {p.split("/")[0]: {"kind": "sdk", "version": p.split("/")[1]} for p in packs.split()}
 if packs: packs["Aliased.Pack"] = {"kind": "sdk", "version": "1.0.0", "alias-to": {"osx-arm64": "Real.Pack.osx"}}
 source = f'<repository type="git" url="https://github.com/{repo}" branch="b" commit="{sha}" />' if repo else ""
 with open(f"{d}/{version}/{pkg}.nuspec", "w") as f: f.write(f"<package><metadata><id>{pkg}</id>{source}</metadata></package>")
 with zipfile.ZipFile(f"{d}/{version}/{pkg}.{version}.nupkg", "w") as z:
     z.writestr("data/WorkloadManifest.json", json.dumps({"version": version, "workloads": {w: {} for w in workloads.split()}, "packs": packs}))
+    if xcode: z.writestr("data/WorkloadDependencies.json", json.dumps({ident: {"workload": {"version": version}, "xcode": {"version": f"[{xcode},)", "recommendedVersion": xcode}}}))
 PY
 manifest() { python3 -I "$srv/manifest.py" "$srv/www" "$@"; }
 package() { manifest "$@"; }   # FEED ID VERSION
@@ -267,7 +268,7 @@ for f in darc-pub-dotnet-macios-cccccccc darc-pub-dotnet-macios-gone0000 dotnet1
 mkdir -p "$srv/www/nuget.org/microsoft.netcore.app.ref" && echo '{"versions":["10.0.16","11.0.1"]}' > "$srv/www/nuget.org/microsoft.netcore.app.ref/index.json"
 # the script's main, with every service replaced by the local one
 local_run() { ( DNCENG="$W/dnceng"; NUGET_ORG="$W/nuget.org/index.json"; NUGET_ORG_FLAT="$W/nuget.org"; RAW_GITHUB="$W/raw"; SDK_HOSTS=("$W/released" "$W/daily")
-  INSTALL_SCRIPT_URL="$W/dotnet-install.sh"; RETRY_DELAY=0; set -euo pipefail; main "$@" ) 2>&1; }
+  GITHUB_API="$W/api"; INSTALL_SCRIPT_URL="$W/dotnet-install.sh"; RETRY_DELAY=0; installed_xcode() { echo 27.2; }; set -euo pipefail; main "$@" ) 2>&1; }
 # fake_sdk DIR VERSION COMMIT RUNTIME: an SDK folder as the archive leaves it, with a fake dotnet
 fake_sdk() {
   mkdir -p "$1/sdk/$2" "$1/shared/Microsoft.NETCore.App/$4"
@@ -361,6 +362,35 @@ check "the older band's maui is left alone" "11.0.0-rc.1.9" "$(ls .dotnet/sdk-ma
 manifest general-testing $sdk.maui 12.0.100-alpha.1 12.0.0-ci.main.2 maui
 out="$(local_run --skip-sdk --workloads maui)"
 check "a newer CI build replaces the one in the folder" "12.0.0-ci.main.2" "$(ls .dotnet/sdk-manifests/12.0.100-alpha.1/$sdk.maui)"
+
+echo "== --platform-fixes: the newest builds of the release branches, for the Xcode there is"
+commits() { mkdir -p "$srv/www/api/repos/$1" && python3 -I -c 'import json, sys; print(json.dumps([{"sha": s, "parents": [{"sha": "f" * 40}]} for s in sys.argv[1:]]))' "${@:2}" > "$srv/www/api/repos/$1/commits"; }
+sha() { printf "$1%.0s" $(seq 40); }
+commits dotnet/macios "$(sha 1)" "$(sha 2)" "$(sha 3)" "$(sha 4)" "$(sha 5)"; commits dotnet/android "$(sha 6)" "$(sha 7)"
+for n in 2 3 4 5; do feed darc-pub-dotnet-macios-$(sha $n | cut -c1-8); done; feed darc-pub-dotnet-android-66666666; feed darc-pub-dotnet-android-77777777
+manifest darc-pub-dotnet-macios-22222222 $sdk.ios 11.0.100 27.3.9 ios dotnet/macios "$(sha 2)" "" 27.3
+manifest darc-pub-dotnet-macios-33333333 $sdk.ios 11.0.100 27.3.8 ios dotnet/macios "$(sha 3)" "" 27.3
+manifest darc-pub-dotnet-macios-44444444 $sdk.ios 11.0.100 27.2.60 ios dotnet/macios "$(sha 4)" "" 27.2
+manifest darc-pub-dotnet-macios-55555555 $sdk.ios 11.0.100 27.2.55 ios dotnet/macios "$(sha 5)" "" 27.2
+manifest darc-pub-dotnet-android-66666666 $sdk.android 11.0.100 37.2.99 android dotnet/android "$(sha 6)"
+manifest darc-pub-dotnet-android-77777777 $sdk.android 11.0.100 37.2.98 android dotnet/android "$(sha 7)"
+p="$srv/fixes"; mkdir -p "$p"; cd "$p"; : > "$FAKE_LOG"; m=.dotnet/sdk-manifests/11.0.100
+fake_sdk .dotnet 11.0.102 $A 11.0.2; bundled .dotnet 11.0.100 $mono 11.0.102 wasm-tools
+out="$(local_run --skip-sdk --workloads ios)"
+check "without it: the released ones" "27.2.40 37.2.65" "$(ls $m/$sdk.ios) $(ls $m/$sdk.android)"
+out="$(local_run --skip-sdk --platform-fixes --workloads ios)"; rc=$?
+check "exit code" "0" "$rc"
+check "ios: the newest for Xcode 27.2, past the ones for 27.3" "27.2.60" "$(ls $m/$sdk.ios)"
+check "android: the newest" "37.2.99" "$(ls $m/$sdk.android)"
+check "sources: the feeds of those two commits" "nuget.org dotnet11 darc-pub-dotnet-dotnet-aaaaaaaa darc-pub-dotnet-dotnet-aaaaaaaa-1 darc-pub-dotnet-android-66666666 darc-pub-dotnet-macios-44444444 darc-pub-dotnet-macios-cccccccc" "$(sources)"
+out="$(local_run --skip-sdk --workloads ios)"
+check "a later run without it keeps them" "27.2.60 37.2.99" "$(ls $m/$sdk.ios) $(ls $m/$sdk.android)"
+check "no Xcode note when they match" "0" "$(echo "$out" | grep -c 'made for Xcode')"
+manifest nuget.org $sdk.ios 11.0.100 27.3.20 ios "" "" "" 27.3
+out="$(local_run --skip-sdk --workloads ios)"
+check "an ios for another Xcode: said so" "1" "$(echo "$out" | grep -c '! made for Xcode 27.3, this Mac has 27.2')"
+cd "$srv/alpha"; out="$(local_run --skip-sdk --platform-fixes --workloads ios)"
+check "prerelease band: nothing to add" "1" "$(echo "$out" | grep -c 'platform-fixes: nothing to add')"
 
 echo "== the same SDK version built again"
 p="$srv/rebuild"; mkdir -p "$p"; cd "$p"; : > "$FAKE_LOG"
